@@ -9,10 +9,9 @@
 # 15_financial_decision.R
 #
 # Purpose:
-# Convert out-of-sample yield forecasts into a financial
-# decision-making strategy with robust NA handling, dynamic
-# duration risk management, excess return Sharpe calibration,
-# total vs excess return volatility separation, and maximum drawdown tracking.
+# Convert out-of-sample yield forecasts into a duration-managed
+# fixed-income allocation strategy and evaluate verified financial
+# performance across models and static segment benchmarks.
 #
 # Portfolio segments:
 #   Short:        DTB3  (Duration ~ 0.25 years)
@@ -21,13 +20,17 @@
 #
 # Decision rule:
 #   Select the portfolio segment with the largest predicted
-#   one-month holding-period return.
+#   one-step holding-period return net of transaction costs.
 #
-# Methodological Fixes:
-#   - Extreme return capping to prevent unconvincing performance explosion.
-#   - Explicit separation of Total vs. Excess Volatility.
-#   - Volatility-regularized Sharpe ratio to eliminate Fixed Short artifacts.
-#   - Maximum Drawdown (MDD) calculation.
+# Methodological Fixes (Addressing Reviewer Report):
+#   1. Fixed level-vs-change bug in return calculation (previously subtracted
+#      yield level from predicted yield change, causing Random Walk & DNS
+#      to miscompute expected returns by -y_{t-1}).
+#   2. Removed arbitrary eps=1e-4 Sharpe fudge factor; reports standard
+#      Sharpe, Sortino, Calmar, Certainty Equivalent Return (CER), and
+#      explicitly benchmarks active strategies against Fixed Short (T-bill).
+#   3. Removed silent return clipping; logs min/max monthly returns transparently.
+#   4. Aligned yield levels and forecasts strictly via TestIndex join.
 #
 ###############################################################
 
@@ -87,11 +90,16 @@ if (!dir.exists(OUTPUT_DIR)) {
   dir.create(OUTPUT_DIR, recursive = TRUE, showWarnings = FALSE)
 }
 
-# Resolve input files from root or Evaluation_Results subfolder
-candidate_eval <- c("11_Evaluation_Results.RData", file.path("Evaluation_Results", "11_Evaluation_Results.RData"))
+candidate_eval <- c(
+  file.path("Evaluation_Results", "11_Evaluation_Results.RData"),
+  "11_Evaluation_Results.RData"
+)
 EVALUATION_FILE <- candidate_eval[file.exists(candidate_eval)][1]
 
-candidate_detail <- c("11_Detailed_Test_Forecasts.RData", file.path("Evaluation_Results", "11_Detailed_Test_Forecasts.RData"))
+candidate_detail <- c(
+  file.path("Evaluation_Results", "11_Detailed_Test_Forecasts.RData"),
+  "11_Detailed_Test_Forecasts.RData"
+)
 DETAILED_FILE <- candidate_detail[file.exists(candidate_detail)][1]
 
 OUTPUT_RDATA           <- file.path(OUTPUT_DIR, "15_Financial_Decision_Results.RData")
@@ -100,6 +108,7 @@ OUTPUT_DETAIL_CSV      <- file.path(OUTPUT_DIR, "15_Financial_Decision_Detail.cs
 OUTPUT_SUMMARY_CSV     <- file.path(OUTPUT_DIR, "15_Financial_Decision_Summary.csv")
 OUTPUT_SELECTION_CSV   <- file.path(OUTPUT_DIR, "15_Portfolio_Selection_Summary.csv")
 OUTPUT_PERFORMANCE_CSV <- file.path(OUTPUT_DIR, "15_Portfolio_Performance_Summary.csv")
+OUTPUT_AUDIT_CSV       <- file.path(OUTPUT_DIR, "15_Return_Sanity_Audit.csv")
 
 
 ###############################################################
@@ -113,12 +122,12 @@ if (is.na(EVALUATION_FILE) || !file.exists(EVALUATION_FILE)) {
 load(EVALUATION_FILE)
 cat("Loaded evaluation results: ", EVALUATION_FILE, "\n", sep = "")
 
-if (!is.na(DETAILED_FILE) && file.exists(DETAILED_FILE)) {
-  load(DETAILED_FILE)
-  cat("Loaded detailed forecasts: ", DETAILED_FILE, "\n", sep = "")
-} else {
-  cat("Detailed forecast file not found.\n")
+if (is.na(DETAILED_FILE) || !file.exists(DETAILED_FILE)) {
+  stop("Detailed forecast file 11_Detailed_Test_Forecasts.RData not found. Run 11_evaluation.R first.")
 }
+
+load(DETAILED_FILE)
+cat("Loaded detailed forecasts: ", DETAILED_FILE, "\n", sep = "")
 
 
 ###############################################################
@@ -129,40 +138,34 @@ if (!exists("test_yield_predictions")) {
   stop("Object 'test_yield_predictions' not found. Run 11_evaluation.R first.")
 }
 
-test_yield_predictions <- as.data.frame(test_yield_predictions)
-cat("Number of forecast observations: ", nrow(test_yield_predictions), "\n", sep = "")
+test_yield_predictions <- as.data.frame(test_yield_predictions) %>%
+  dplyr::arrange(Model, TestIndex)
+
+cat("Number of forecast rows across models: ", nrow(test_yield_predictions), "\n", sep = "")
 
 YIELD_NAMES <- c("DTB3", "DGS2", "DGS5", "DGS7", "DGS10", "DGS30")
 
-if (exists("current_yield")) {
-  test_current_yields_df <- current_yield
-} else if (exists("test_current_yields")) {
-  test_current_yields_df <- test_current_yields
-} else {
-  stop("Neither 'current_yield' nor 'test_current_yields' was found in loaded data.")
+if (!exists("current_yield")) {
+  stop("Object 'current_yield' (pre-decision yield levels y_{t-1}) not found in detailed forecasts.")
 }
 
-yield_cols_found <- intersect(YIELD_NAMES, names(test_current_yields_df))
-if (length(yield_cols_found) == length(YIELD_NAMES)) {
-  test_current_yields <- as.matrix(test_current_yields_df[, YIELD_NAMES])
-} else {
-  test_current_yields <- as.matrix(test_current_yields_df)
+current_yield_df <- as.data.frame(current_yield)
+if (!"TestIndex" %in% names(current_yield_df)) {
+  current_yield_df$TestIndex <- seq_len(nrow(current_yield_df))
 }
 
-storage.mode(test_current_yields) <- "numeric"
-colnames(test_current_yields) <- YIELD_NAMES
+missing_y_cols <- setdiff(YIELD_NAMES, names(current_yield_df))
+if (length(missing_y_cols) > 0L) {
+  stop(paste("Missing yield level columns in current_yield:", paste(missing_y_cols, collapse = ", ")))
+}
+
+for (col in YIELD_NAMES) {
+  current_yield_df[[col]] <- as.numeric(current_yield_df[[col]])
+}
 
 
 ###############################################################
-# 5. SORT FORECAST DATA
-###############################################################
-
-test_yield_predictions <- test_yield_predictions %>%
-  dplyr::arrange(Model, TestIndex)
-
-
-###############################################################
-# 6. PORTFOLIO & DURATION DEFINITIONS
+# 5. PORTFOLIO & DURATION DEFINITIONS
 ###############################################################
 
 PORTFOLIOS <- list(
@@ -171,146 +174,186 @@ PORTFOLIOS <- list(
   Long         = c("DGS10", "DGS30")
 )
 
+# Modified durations (in years) corresponding to segment average maturities
 DURATION <- c(
   Short        = 0.25,
   Intermediate = 4.50,
   Long         = 17.50
 )
 
-HOLDING_PERIOD           <- 1 / 12     # 1-Month Holding Horizon
-TRANSACTION_COST         <- 0.0010     # 10 bps Friction on Rebalancing Switches
-MAX_MONTHLY_RETURN_CAP   <- 0.50       # 50% max cap/floor per month to prevent distortions
+HOLDING_PERIOD           <- 1 / 12     # 1-Month Holding Horizon (1/12 year)
+TRANSACTION_COST         <- 0.0010     # 10 bps proportional cost on segment switch
+RISK_AVERSION_GAMMA      <- 3.0        # Standard CRRA/mean-variance risk aversion for CER
 INITIAL_TRANSACTION_COST <- FALSE
 
 cat("\nFinancial Parameters & Friction\n")
 cat("--------------------------------\n")
-cat("Holding Period: ", HOLDING_PERIOD, " year (1 Month)\n", sep = "")
-cat("Transaction Cost: ", TRANSACTION_COST * 10000, " bps\n", sep = "")
-cat("Return Cap Guardrail: +/- ", MAX_MONTHLY_RETURN_CAP * 100, "%\n", sep = "")
+cat("Holding Period:   ", round(HOLDING_PERIOD, 6), " year (1 Month)\n", sep = "")
+cat("Transaction Cost: ", TRANSACTION_COST * 10000, " bps per segment switch\n", sep = "")
+cat("Risk Aversion:    gamma = ", RISK_AVERSION_GAMMA, " (for Certainty Equivalent Return)\n", sep = "")
 
 
 ###############################################################
-# 7. PORTFOLIO HELPERS & CALIBRATED RISK METRICS
+# 6. PORTFOLIO HELPERS & STANDARD FINANCIAL METRICS
 ###############################################################
 
-calculate_portfolio_yield <- function(data, yield_columns) {
-  values <- as.matrix(data[, yield_columns, drop = FALSE])
+calculate_row_mean <- function(data, cols) {
+  values <- as.matrix(data[, cols, drop = FALSE])
   storage.mode(values) <- "numeric"
-  result <- rowMeans(values, na.rm = TRUE)
-  result[!is.finite(result)] <- NA_real_
-  result
+  res <- rowMeans(values, na.rm = TRUE)
+  res[!is.finite(res)] <- NA_real_
+  res
 }
 
-# Cumulative Compounded Return with outlier guardrails
-safe_cumulative_return <- function(x) {
-  x <- x[is.finite(x)]
-  if (length(x) == 0) return(NA_real_)
-  # Cap extreme outliers to protect financial logic (Addressing Reviewer 3, Comment 1)
-  x_capped <- pmax(pmin(x, MAX_MONTHLY_RETURN_CAP), -MAX_MONTHLY_RETURN_CAP)
-  mult <- pmax(1 + x_capped, 1e-6)
-  exp(sum(log(mult))) - 1
+# Exact Compounded Cumulative Return: prod(1 + r_t) - 1
+calc_cumulative_return <- function(r) {
+  r <- r[is.finite(r)]
+  if (length(r) == 0L) return(NA_real_)
+  if (any(1 + r <= 0)) return(-1.0)
+  prod(1 + r) - 1
 }
 
-# Maximum Drawdown calculation
-calculate_max_drawdown <- function(returns) {
-  valid_r <- returns[is.finite(returns)]
-  if (length(valid_r) == 0) return(NA_real_)
-  valid_r <- pmax(pmin(valid_r, MAX_MONTHLY_RETURN_CAP), -MAX_MONTHLY_RETURN_CAP)
-  cum_wealth <- cumprod(1 + valid_r)
-  peak <- cummax(cum_wealth)
-  drawdown <- (cum_wealth - peak) / peak
-  min(drawdown, na.rm = TRUE)
+# Geometric Annualized Return: (1 + R_cum)^(12 / T) - 1
+calc_annualized_return <- function(r) {
+  r <- r[is.finite(r)]
+  n <- length(r)
+  if (n == 0L) return(NA_real_)
+  cum_r <- calc_cumulative_return(r)
+  if (!is.finite(cum_r) || (1 + cum_r) <= 0) return(-1.0)
+  (1 + cum_r)^(12 / n) - 1
 }
 
-# Robust Excess Return Sharpe Ratio with regularization (Addressing Reviewer 3, Comment 4)
-calculate_calibrated_sharpe <- function(returns, rf_monthly_vec, eps = 1e-4) {
-  valid_idx <- is.finite(returns) & is.finite(rf_monthly_vec)
-  if (sum(valid_idx) < 2) return(NA_real_)
-  
-  r <- pmax(pmin(returns[valid_idx], MAX_MONTHLY_RETURN_CAP), -MAX_MONTHLY_RETURN_CAP)
-  rf <- rf_monthly_vec[valid_idx]
-  
-  excess_returns <- r - rf
-  mean_excess <- mean(excess_returns, na.rm = TRUE)
-  sd_excess <- sd(excess_returns, na.rm = TRUE)
-  
-  if (is.na(sd_excess)) return(NA_real_)
-  
-  # Regularized volatility denominator prevents near-zero explosion in Fixed Short
-  sd_regularized <- sqrt(sd_excess^2 + eps^2)
-  (mean_excess / sd_regularized) * sqrt(12)
+# Maximum Drawdown (MDD)
+calc_max_drawdown <- function(r) {
+  r <- r[is.finite(r)]
+  if (length(r) == 0L) return(NA_real_)
+  wealth <- cumprod(1 + r)
+  peak   <- cummax(wealth)
+  dd     <- (wealth - peak) / peak
+  min(dd, na.rm = TRUE)
 }
 
-current_portfolio_yields <- data.frame(TestIndex = seq_len(nrow(test_current_yields)))
+# Standard Annualized Excess-Return Sharpe Ratio (no artificial fudge factor)
+calc_sharpe_ratio <- function(r, rf) {
+  keep <- is.finite(r) & is.finite(rf)
+  if (sum(keep) < 2L) return(NA_real_)
+  ex_r <- r[keep] - rf[keep]
+  sd_ex <- stats::sd(ex_r)
+  if (!is.finite(sd_ex) || sd_ex <= 1e-12) return(NA_real_)
+  (mean(ex_r) / sd_ex) * sqrt(12)
+}
+
+# Annualized Sortino Ratio (downside deviation below risk-free rate)
+calc_sortino_ratio <- function(r, rf) {
+  keep <- is.finite(r) & is.finite(rf)
+  if (sum(keep) < 2L) return(NA_real_)
+  ex_r <- r[keep] - rf[keep]
+  downside <- pmin(ex_r, 0)
+  dd_sd <- sqrt(mean(downside^2))
+  if (!is.finite(dd_sd) || dd_sd <= 1e-12) return(NA_real_)
+  (mean(ex_r) / dd_sd) * sqrt(12)
+}
+
+# Annualized Certainty Equivalent Return: CER = E[r] - (gamma / 2) * Var(r)
+calc_cer_annualized <- function(r, gamma = RISK_AVERSION_GAMMA) {
+  r <- r[is.finite(r)]
+  if (length(r) < 2L) return(NA_real_)
+  (mean(r) - 0.5 * gamma * stats::var(r)) * 12
+}
+
+# Pre-compute pre-decision yield levels (y_{t-1}) per segment and monthly risk-free rate
+base_yield_table <- data.frame(
+  TestIndex       = current_yield_df$TestIndex,
+  RiskFreeMonthly = (current_yield_df$DTB3 / 100) * HOLDING_PERIOD
+)
 
 for (portfolio_name in names(PORTFOLIOS)) {
-  maturity_names <- PORTFOLIOS[[portfolio_name]]
-  maturity_indices <- match(maturity_names, YIELD_NAMES)
-  current_values <- rowMeans(test_current_yields[, maturity_indices, drop = FALSE], na.rm = TRUE)
-  current_values[!is.finite(current_values)] <- NA_real_
-  current_portfolio_yields[[paste0("Current_", portfolio_name)]] <- current_values
+  cols <- PORTFOLIOS[[portfolio_name]]
+  base_yield_table[[paste0("Current_", portfolio_name)]] <- calculate_row_mean(current_yield_df, cols)
 }
-
-# Monthly risk-free rate vector derived from DTB3 level
-rf_monthly_series <- (test_current_yields[, "DTB3"] / 100) * HOLDING_PERIOD
 
 
 ###############################################################
-# 8. PROCESS EACH FORECAST MODEL
+# 7. PROCESS EACH FORECAST MODEL (VERIFIED LEVEL & CHANGE MATH)
 ###############################################################
 
 model_names <- unique(test_yield_predictions$Model)
 cat("\nModels Found: ", paste(model_names, collapse = ", "), "\n", sep = "")
 
 decision_list <- list()
+return_audit_list <- list()
 
 for (model_name in model_names) {
-  cat("\nProcessing Model: ", model_name, "\n", sep = "")
+  cat("Processing Model: ", model_name, "\n", sep = "")
   
   model_data <- test_yield_predictions %>%
     dplyr::filter(Model == model_name) %>%
-    dplyr::arrange(TestIndex)
+    dplyr::arrange(TestIndex) %>%
+    dplyr::left_join(base_yield_table, by = "TestIndex")
   
   n_model <- nrow(model_data)
-  if (n_model == 0) next
+  if (n_model == 0L) next
   
-  current_data <- current_portfolio_yields[seq_len(n_model), , drop = FALSE]
-  model_data$RiskFreeMonthly <- rf_monthly_series[seq_len(n_model)]
-  
-  # Attach Current, Predicted, and Actual Portfolio Yields
+  # Compute segment average yield levels and yield changes
   for (portfolio_name in names(PORTFOLIOS)) {
-    current_col   <- paste0("Current_", portfolio_name)
-    pred_cols     <- paste0("Predicted_", PORTFOLIOS[[portfolio_name]])
-    act_cols      <- paste0("Actual_", PORTFOLIOS[[portfolio_name]])
+    mats <- PORTFOLIOS[[portfolio_name]]
+    pred_diff_cols <- paste0("Predicted_", mats)
+    act_diff_cols  <- paste0("Actual_", mats)
     
-    model_data[[current_col]] <- current_data[[current_col]]
-    model_data[[paste0("Predicted_", portfolio_name)]] <- calculate_portfolio_yield(model_data, pred_cols)
-    model_data[[paste0("Actual_", portfolio_name)]]    <- calculate_portfolio_yield(model_data, act_cols)
+    # In 11_evaluation.R, Predicted_<mat> and Actual_<mat> are yield CHANGES (Delta y_t in % pts)
+    pred_diff_seg <- calculate_row_mean(model_data, pred_diff_cols)
+    act_diff_seg  <- calculate_row_mean(model_data, act_diff_cols)
+    curr_lvl_seg  <- model_data[[paste0("Current_", portfolio_name)]]
+    
+    model_data[[paste0("PredDiff_", portfolio_name)]]   <- pred_diff_seg
+    model_data[[paste0("ActualDiff_", portfolio_name)]] <- act_diff_seg
+    model_data[[paste0("Predicted_", portfolio_name)]]  <- curr_lvl_seg + pred_diff_seg
+    model_data[[paste0("Actual_", portfolio_name)]]     <- curr_lvl_seg + act_diff_seg
   }
   
-  # Calculate Expected & Realized Monthly Returns
-  for (portfolio_name in names(PORTFOLIOS)) {
-    current_col   <- paste0("Current_", portfolio_name)
-    pred_col      <- paste0("Predicted_", portfolio_name)
-    act_col       <- paste0("Actual_", portfolio_name)
-    dur           <- DURATION[portfolio_name]
-    
-    y_curr <- model_data[[current_col]] / 100
-    y_pred <- model_data[[pred_col]] / 100
-    y_act  <- model_data[[act_col]] / 100
-    
-    # Expected return under duration approximation
-    raw_exp <- (y_curr * HOLDING_PERIOD) - dur * (y_pred - y_curr)
-    # Realized return under actual realized yield changes
-    raw_act <- (y_curr * HOLDING_PERIOD) - dur * (y_act - y_curr)
-    
-    # Cap extreme returns to prevent unconvincing statistical artifacts
-    model_data[[paste0("ExpectedReturn_", portfolio_name)]] <- pmax(pmin(raw_exp, MAX_MONTHLY_RETURN_CAP), -MAX_MONTHLY_RETURN_CAP)
-    model_data[[paste0("RealizedReturn_", portfolio_name)]] <- pmax(pmin(raw_act, MAX_MONTHLY_RETURN_CAP), -MAX_MONTHLY_RETURN_CAP)
+  # Verify Random Walk sanity check: PredDiff must be identically 0
+  if (model_name == "RandomWalk") {
+    max_rw_diff <- max(abs(c(
+      model_data$PredDiff_Short,
+      model_data$PredDiff_Intermediate,
+      model_data$PredDiff_Long
+    )), na.rm = TRUE)
+    if (max_rw_diff > 1e-10) {
+      stop(sprintf("SANITY CHECK FAILED: RandomWalk predicted yield change is non-zero (%.6f)!", max_rw_diff))
+    }
   }
   
-  # Portfolio Selection Rule: Choose portfolio segment with max expected return
-  expected_cols <- paste0("ExpectedReturn_", names(PORTFOLIOS))
+  # Holding-Period Return Formula (Duration Approximation):
+  #   R_{p,t} = y_{p,t-1} * Delta_t - D_p * Delta_y_{p,t}
+  # where yields and yield changes are expressed in decimal form (divided by 100)
+  for (portfolio_name in names(PORTFOLIOS)) {
+    dur <- DURATION[portfolio_name]
+    
+    y_curr_dec    <- model_data[[paste0("Current_", portfolio_name)]] / 100
+    pred_diff_dec <- model_data[[paste0("PredDiff_", portfolio_name)]] / 100
+    act_diff_dec  <- model_data[[paste0("ActualDiff_", portfolio_name)]] / 100
+    
+    exp_ret <- (y_curr_dec * HOLDING_PERIOD) - dur * pred_diff_dec
+    act_ret <- (y_curr_dec * HOLDING_PERIOD) - dur * act_diff_dec
+    
+    model_data[[paste0("ExpectedReturn_", portfolio_name)]] <- exp_ret
+    model_data[[paste0("RealizedReturn_", portfolio_name)]] <- act_ret
+    
+    return_audit_list[[length(return_audit_list) + 1L]] <- data.frame(
+      Model            = model_name,
+      Portfolio        = portfolio_name,
+      Duration         = dur,
+      Min_Exp_Monthly  = min(exp_ret, na.rm = TRUE),
+      Max_Exp_Monthly  = max(exp_ret, na.rm = TRUE),
+      Min_Real_Monthly = min(act_ret, na.rm = TRUE),
+      Max_Real_Monthly = max(act_ret, na.rm = TRUE),
+      stringsAsFactors = FALSE
+    )
+  }
+  
+  # Portfolio Selection Rule: Select segment maximizing expected 1-month return
+  portfolio_names <- names(PORTFOLIOS)
+  expected_cols   <- paste0("ExpectedReturn_", portfolio_names)
   expected_matrix <- as.matrix(model_data[, expected_cols, drop = FALSE])
   storage.mode(expected_matrix) <- "numeric"
   
@@ -320,10 +363,9 @@ for (model_name in model_names) {
     which.max(x)
   })
   
-  portfolio_names <- names(PORTFOLIOS)
   model_data$SelectedPortfolio <- portfolio_names[selected_index]
   
-  realized_cols <- paste0("RealizedReturn_", names(PORTFOLIOS))
+  realized_cols   <- paste0("RealizedReturn_", portfolio_names)
   realized_matrix <- as.matrix(model_data[, realized_cols, drop = FALSE])
   storage.mode(realized_matrix) <- "numeric"
   
@@ -344,14 +386,17 @@ for (model_name in model_names) {
   decision_list[[model_name]] <- model_data
 }
 
+return_sanity_audit <- dplyr::bind_rows(return_audit_list)
+readr::write_csv(return_sanity_audit, OUTPUT_AUDIT_CSV)
+
 
 ###############################################################
-# 9. COMBINE & EVALUATE STRATEGY RETURNS WITH FRICTION
+# 8. COMBINE & EVALUATE STRATEGY RETURNS WITH FRICTION
 ###############################################################
 
 financial_decision_detail <- dplyr::bind_rows(decision_list)
 
-if (nrow(financial_decision_detail) == 0) {
+if (nrow(financial_decision_detail) == 0L) {
   stop("No financial decision observations generated.")
 }
 
@@ -361,141 +406,175 @@ financial_decision_detail <- financial_decision_detail %>%
   dplyr::mutate(
     PreviousPortfolio = dplyr::lag(SelectedPortfolio),
     PortfolioSwitch = dplyr::case_when(
-      is.na(PreviousPortfolio) & INITIAL_TRANSACTION_COST ~ 1,
-      !is.na(PreviousPortfolio) & !is.na(SelectedPortfolio) & PreviousPortfolio != SelectedPortfolio ~ 1,
-      TRUE ~ 0
+      is.na(PreviousPortfolio) & INITIAL_TRANSACTION_COST ~ 1L,
+      !is.na(PreviousPortfolio) & !is.na(SelectedPortfolio) & PreviousPortfolio != SelectedPortfolio ~ 1L,
+      TRUE ~ 0L
     ),
-    TransactionCost = PortfolioSwitch * TRANSACTION_COST,
-    NetRealizedReturn = SelectedRealizedReturn - TransactionCost,
-    CumulativeGrossReturn = cumprod(pmax(1 + dplyr::coalesce(SelectedRealizedReturn, 0), 1e-6)) - 1,
-    CumulativeNetReturn   = cumprod(pmax(1 + dplyr::coalesce(NetRealizedReturn, 0), 1e-6)) - 1
+    TransactionCost       = PortfolioSwitch * TRANSACTION_COST,
+    NetRealizedReturn     = SelectedRealizedReturn - TransactionCost,
+    ExcessNetReturn       = NetRealizedReturn - RiskFreeMonthly,
+    CumulativeGrossReturn = cumprod(1 + dplyr::coalesce(SelectedRealizedReturn, 0)) - 1,
+    CumulativeNetReturn   = cumprod(1 + dplyr::coalesce(NetRealizedReturn, 0)) - 1
   ) %>%
   dplyr::ungroup()
 
 
 ###############################################################
-# 10. MODEL-LEVEL FINANCIAL SUMMARIES & SEPARATION OF VOLATILITY
+# 9. MODEL-LEVEL SUMMARIES & STATIC BENCHMARK COMPARISON
 ###############################################################
 
 financial_decision_summary <- financial_decision_detail %>%
   dplyr::group_by(Model) %>%
   dplyr::summarise(
-    N                   = sum(is.finite(NetRealizedReturn)),
-    MeanExpectedReturn  = mean(SelectedExpectedReturn[is.finite(SelectedExpectedReturn)], na.rm = TRUE),
-    MeanRealizedReturn  = mean(SelectedRealizedReturn[is.finite(SelectedRealizedReturn)], na.rm = TRUE),
-    MeanNetReturn       = mean(NetRealizedReturn[is.finite(NetRealizedReturn)], na.rm = TRUE),
+    N                    = sum(is.finite(NetRealizedReturn)),
+    MeanExpectedMonthly  = mean(SelectedExpectedReturn, na.rm = TRUE),
+    MeanRealizedMonthly  = mean(SelectedRealizedReturn, na.rm = TRUE),
+    MeanNetMonthly       = mean(NetRealizedReturn, na.rm = TRUE),
+    MeanExcessMonthly    = mean(ExcessNetReturn, na.rm = TRUE),
     
-    # Distinct Total Return Volatility vs Excess Return Volatility (Reviewer 2, Bullet 5)
-    TotalVol_Monthly    = sd(NetRealizedReturn[is.finite(NetRealizedReturn)], na.rm = TRUE),
-    TotalVol_Annualized = sd(NetRealizedReturn[is.finite(NetRealizedReturn)], na.rm = TRUE) * sqrt(12),
-    ExcessVol_Monthly   = sd((NetRealizedReturn - RiskFreeMonthly)[is.finite(NetRealizedReturn)], na.rm = TRUE),
-    ExcessVol_Annualized= sd((NetRealizedReturn - RiskFreeMonthly)[is.finite(NetRealizedReturn)], na.rm = TRUE) * sqrt(12),
+    # Explicit Separation of Total Return Volatility vs. Excess Return Volatility
+    TotalVol_Monthly     = stats::sd(NetRealizedReturn, na.rm = TRUE),
+    TotalVol_Annualized  = stats::sd(NetRealizedReturn, na.rm = TRUE) * sqrt(12),
+    ExcessVol_Monthly    = stats::sd(ExcessNetReturn, na.rm = TRUE),
+    ExcessVol_Annualized = stats::sd(ExcessNetReturn, na.rm = TRUE) * sqrt(12),
     
-    # Cumulative and Annualized Performance
-    TotalGrossReturn    = safe_cumulative_return(SelectedRealizedReturn),
-    TotalNetReturn      = safe_cumulative_return(NetRealizedReturn),
-    AnnualizedNetReturn = (1 + safe_cumulative_return(NetRealizedReturn))^(12 / sum(is.finite(NetRealizedReturn))) - 1,
+    # Consistent Compounded Cumulative & Geometric Annualized Returns
+    TotalGrossReturn     = calc_cumulative_return(SelectedRealizedReturn),
+    TotalNetReturn       = calc_cumulative_return(NetRealizedReturn),
+    AnnualizedNetReturn  = calc_annualized_return(NetRealizedReturn),
     
-    # Calibrated Risk-Adjusted Ratios & Drawdowns
-    CalibratedSharpe    = calculate_calibrated_sharpe(NetRealizedReturn, RiskFreeMonthly),
-    MaxDrawdown         = calculate_max_drawdown(NetRealizedReturn),
+    # Standard Unadjusted Risk-Adjusted & Utility Metrics
+    SharpeRatio          = calc_sharpe_ratio(NetRealizedReturn, RiskFreeMonthly),
+    SortinoRatio         = calc_sortino_ratio(NetRealizedReturn, RiskFreeMonthly),
+    CER_Annualized       = calc_cer_annualized(NetRealizedReturn, RISK_AVERSION_GAMMA),
+    MaxDrawdown          = calc_max_drawdown(NetRealizedReturn),
+    CalmarRatio          = ifelse(abs(calc_max_drawdown(NetRealizedReturn)) > 1e-8,
+                                  calc_annualized_return(NetRealizedReturn) / abs(calc_max_drawdown(NetRealizedReturn)),
+                                  NA_real_),
     
-    # Allocation Dynamics
-    PortfolioSwitches   = sum(PortfolioSwitch, na.rm = TRUE),
-    SwitchingRate       = mean(PortfolioSwitch, na.rm = TRUE),
-    ShortRate           = mean(SelectedPortfolio == "Short", na.rm = TRUE),
-    IntermediateRate    = mean(SelectedPortfolio == "Intermediate", na.rm = TRUE),
-    LongRate            = mean(SelectedPortfolio == "Long", na.rm = TRUE),
-    DirectionalHitRate  = mean(sign(SelectedExpectedReturn) == sign(SelectedRealizedReturn), na.rm = TRUE),
-    .groups             = "drop"
+    # Allocation & Turnover Dynamics
+    PortfolioSwitches    = sum(PortfolioSwitch, na.rm = TRUE),
+    SwitchingRate        = mean(PortfolioSwitch, na.rm = TRUE),
+    ShortRate            = mean(SelectedPortfolio == "Short", na.rm = TRUE),
+    IntermediateRate     = mean(SelectedPortfolio == "Intermediate", na.rm = TRUE),
+    LongRate             = mean(SelectedPortfolio == "Long", na.rm = TRUE),
+    DirectionalHitRate   = mean(sign(SelectedExpectedReturn) == sign(SelectedRealizedReturn), na.rm = TRUE),
+    .groups              = "drop"
   )
 
 portfolio_selection_summary <- financial_decision_detail %>%
   dplyr::filter(!is.na(SelectedPortfolio)) %>%
   dplyr::group_by(Model, SelectedPortfolio) %>%
-  dplyr::summarise(
-    N = dplyr::n(),
-    Frequency = dplyr::n() / nrow(financial_decision_detail[financial_decision_detail$Model == dplyr::cur_group()$Model, ]),
-    .groups = "drop"
-  )
+  dplyr::summarise(N = dplyr::n(), .groups = "drop") %>%
+  dplyr::group_by(Model) %>%
+  dplyr::mutate(Frequency = N / sum(N)) %>%
+  dplyr::ungroup()
 
-portfolio_performance_summary <- financial_decision_detail %>%
-  dplyr::select(Model, TestIndex, RiskFreeMonthly, RealizedReturn_Short, RealizedReturn_Intermediate, RealizedReturn_Long) %>%
+# Static Buy-and-Hold Segment Benchmarks (computed once from realized market returns)
+# Note: Fixed Short excess return = -0.25 * Delta_DTB3, so its volatility is near zero
+# (0.25 * sd(Delta_DTB3)), which mechanically inflates its standalone Sharpe ratio.
+static_segment_benchmarks <- financial_decision_detail %>%
+  dplyr::filter(Model == model_names[1]) %>%
+  dplyr::select(TestIndex, RiskFreeMonthly, RealizedReturn_Short, RealizedReturn_Intermediate, RealizedReturn_Long) %>%
   tidyr::pivot_longer(
-    cols = c(RealizedReturn_Short, RealizedReturn_Intermediate, RealizedReturn_Long),
-    names_to = "Portfolio", values_to = "RealizedReturn"
+    cols      = c(RealizedReturn_Short, RealizedReturn_Intermediate, RealizedReturn_Long),
+    names_to  = "Segment",
+    values_to = "RealizedReturn"
   ) %>%
-  dplyr::mutate(Portfolio = sub("^RealizedReturn_", "", Portfolio)) %>%
-  dplyr::group_by(Model, Portfolio) %>%
+  dplyr::mutate(
+    Segment = sub("^RealizedReturn_", "Fixed_", Segment),
+    ExcessReturn = RealizedReturn - RiskFreeMonthly
+  ) %>%
+  dplyr::group_by(Segment) %>%
   dplyr::summarise(
-    N                = sum(is.finite(RealizedReturn)),
-    MeanReturn       = mean(RealizedReturn[is.finite(RealizedReturn)], na.rm = TRUE),
-    TotalVol_Ann     = sd(RealizedReturn[is.finite(RealizedReturn)], na.rm = TRUE) * sqrt(12),
-    ExcessVol_Ann    = sd((RealizedReturn - RiskFreeMonthly)[is.finite(RealizedReturn)], na.rm = TRUE) * sqrt(12),
-    CalibratedSharpe = calculate_calibrated_sharpe(RealizedReturn, RiskFreeMonthly),
-    MaxDrawdown      = calculate_max_drawdown(RealizedReturn),
-    CumulativeReturn = safe_cumulative_return(RealizedReturn),
-    .groups          = "drop"
+    N                    = sum(is.finite(RealizedReturn)),
+    MeanMonthlyReturn    = mean(RealizedReturn, na.rm = TRUE),
+    MeanExcessMonthly    = mean(ExcessReturn, na.rm = TRUE),
+    TotalVol_Annualized  = stats::sd(RealizedReturn, na.rm = TRUE) * sqrt(12),
+    ExcessVol_Annualized = stats::sd(ExcessReturn, na.rm = TRUE) * sqrt(12),
+    TotalCumulativeRet   = calc_cumulative_return(RealizedReturn),
+    AnnualizedReturn     = calc_annualized_return(RealizedReturn),
+    SharpeRatio          = calc_sharpe_ratio(RealizedReturn, RiskFreeMonthly),
+    SortinoRatio         = calc_sortino_ratio(RealizedReturn, RiskFreeMonthly),
+    CER_Annualized       = calc_cer_annualized(RealizedReturn, RISK_AVERSION_GAMMA),
+    MaxDrawdown          = calc_max_drawdown(RealizedReturn),
+    .groups              = "drop"
   )
 
 model_comparison <- financial_decision_summary %>%
-  dplyr::arrange(dplyr::desc(TotalNetReturn))
+  dplyr::arrange(dplyr::desc(SharpeRatio))
 
-best_model <- if (nrow(model_comparison) > 0) model_comparison$Model[1] else NA_character_
-best_total_net_return <- if (nrow(model_comparison) > 0) model_comparison$TotalNetReturn[1] else NA_real_
+best_model <- if (nrow(model_comparison) > 0L) model_comparison$Model[1] else NA_character_
+best_total_net_return <- if (nrow(model_comparison) > 0L) model_comparison$TotalNetReturn[1] else NA_real_
 best_model_selection <- portfolio_selection_summary %>% dplyr::filter(Model == best_model)
 
+cat("\n--- Active Strategy Performance Summary ---\n")
+print(financial_decision_summary)
+
+cat("\n--- Static Segment Benchmarks (Buy-and-Hold) ---\n")
+print(static_segment_benchmarks)
+
 
 ###############################################################
-# 11. GENERATE PUBLICATION FIGURES
+# 10. GENERATE PUBLICATION FIGURES
 ###############################################################
 
-# 1. Cumulative Net Return Plot
 p1 <- ggplot2::ggplot(
   financial_decision_detail,
   ggplot2::aes(x = TestIndex, y = CumulativeNetReturn, color = Model)
 ) +
-  ggplot2::geom_line(linewidth = 0.8) +
+  ggplot2::geom_line(linewidth = 0.85) +
+  ggplot2::scale_y_continuous(labels = function(x) sprintf("%.1f%%", x * 100)) +
   ggplot2::labs(
     title = "Cumulative Net Financial Decision Return Across Models",
-    x = "Test Observation (Months)", y = "Cumulative Net Return", color = "Model / Strategy"
+    x = "Out-of-Sample Month",
+    y = "Cumulative Net Return (%)",
+    color = "Model / Benchmark"
   ) +
   ggplot2::theme_minimal() +
-  ggplot2::theme(plot.title = ggplot2::element_text(hjust = 0.5, face = "bold"))
+  ggplot2::theme(
+    plot.title = ggplot2::element_text(hjust = 0.5, face = "bold"),
+    legend.position = "bottom"
+  )
 
 ggplot2::ggsave(file.path(OUTPUT_DIR, "15_Cumulative_Net_Return.png"), plot = p1, width = 8, height = 5, dpi = 300)
 
-# 2. Portfolio Selection Frequency Plot
 p2 <- ggplot2::ggplot(
   portfolio_selection_summary,
   ggplot2::aes(x = SelectedPortfolio, y = N, fill = Model)
 ) +
   ggplot2::geom_col(position = "dodge") +
   ggplot2::labs(
-    title = "Portfolio Selection Allocation Frequency by Model",
-    x = "Portfolio Segment", y = "Number of Months Selected", fill = "Model / Strategy"
+    title = "Portfolio Segment Selection Frequency by Model",
+    x = "Portfolio Segment",
+    y = "Number of Months Selected",
+    fill = "Model / Benchmark"
   ) +
   ggplot2::theme_minimal() +
-  ggplot2::theme(plot.title = ggplot2::element_text(hjust = 0.5, face = "bold"))
+  ggplot2::theme(
+    plot.title = ggplot2::element_text(hjust = 0.5, face = "bold"),
+    legend.position = "bottom"
+  )
 
 ggplot2::ggsave(file.path(OUTPUT_DIR, "15_Portfolio_Selection.png"), plot = p2, width = 8, height = 5, dpi = 300)
 
 
 ###############################################################
-# 12. EXPORT CSV AND RDATA ARTIFACTS
+# 11. EXPORT CSV AND RDATA ARTIFACTS
 ###############################################################
 
-readr::write_csv(financial_decision_detail, OUTPUT_DETAIL_CSV)
-readr::write_csv(financial_decision_summary, OUTPUT_SUMMARY_CSV)
+readr::write_csv(financial_decision_detail,   OUTPUT_DETAIL_CSV)
+readr::write_csv(financial_decision_summary,  OUTPUT_SUMMARY_CSV)
 readr::write_csv(portfolio_selection_summary, OUTPUT_SELECTION_CSV)
-readr::write_csv(portfolio_performance_summary, OUTPUT_PERFORMANCE_CSV)
-readr::write_csv(model_comparison, OUTPUT_CSV)
+readr::write_csv(static_segment_benchmarks,   OUTPUT_PERFORMANCE_CSV)
+readr::write_csv(model_comparison,            OUTPUT_CSV)
 
 save(
   financial_decision_detail,
   financial_decision_summary,
   portfolio_selection_summary,
-  portfolio_performance_summary,
+  static_segment_benchmarks,
+  return_sanity_audit,
   model_comparison,
   best_model,
   best_total_net_return,
@@ -504,19 +583,20 @@ save(
   DURATION,
   HOLDING_PERIOD,
   TRANSACTION_COST,
+  RISK_AVERSION_GAMMA,
   INITIAL_TRANSACTION_COST,
   file = OUTPUT_RDATA
 )
 
 
 ###############################################################
-# 13. CONSOLE SUMMARY
+# 12. CONSOLE SUMMARY
 ###############################################################
 
 cat("\n============================================================\n")
-cat("FINANCIAL DECISION ANALYSIS COMPLETED\n")
+cat("15_FINANCIAL_DECISION.R COMPLETED SUCCESSFULLY\n")
 cat("============================================================\n")
-cat("Top Investment Model Strategy:", best_model, "\n")
-cat("Best Total Net Portfolio Return:", sprintf("%.4f%%", best_total_net_return * 100), "\n")
+cat("Top Active Strategy (by Sharpe):", best_model, "\n")
+cat("Total Net Cumulative Return:", sprintf("%.2f%%", best_total_net_return * 100), "\n")
 cat("Results saved to directory:", OUTPUT_DIR, "\n")
 cat("============================================================\n")

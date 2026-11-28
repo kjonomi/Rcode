@@ -9,13 +9,14 @@
 # 11_evaluation.R
 #
 # Purpose:
-#   1. Audit & reconcile sample observations (742 vs 739 resolution)
-#   2. Evaluate out-of-sample yield forecasts across six maturities
-#   3. Evaluate affine-factor and volatility predictions
-#   4. Fit Random Walk & calibrated Diebold-Li DNS benchmarks
-#   5. Calculate zero-min baseline RMSE Regret & eliminate ranking discrepancies
-#   6. Conduct Diebold--Mariano tests with Newey-West (NW) HAC adjustments
-#   7. Save fully verified evaluation metrics and test-period predictions
+#   1. Audit & reconcile sample observations (742 raw vs 739 effective)
+#   2. Audit numerical adjustments (explicitly log any non-finite/extreme values)
+#   3. Evaluate out-of-sample yield forecasts across six maturities
+#   4. Evaluate affine-factor and volatility predictions
+#   5. Fit properly calibrated Random Walk & Diebold-Li DNS benchmarks on LEVELS
+#   6. Calculate zero-min baseline RMSE Regret & Directional Accuracy
+#   7. Conduct properly aligned Diebold--Mariano tests (per-maturity & panel NW HAC)
+#   8. Reconstruct verified test-period yield levels (no silent 4.00% fallback)
 #
 ###############################################################
 
@@ -73,8 +74,8 @@ if (!dir.exists(OUTPUT_DIR)) {
 
 YIELD_NAMES <- c("DTB3", "DGS2", "DGS5", "DGS7", "DGS10", "DGS30")
 
-# Explicit maturities in years for Nelson-Siegel factor loadings
-MATURITIES <- c(
+# Explicit maturities in YEARS for Nelson-Siegel factor loadings
+MATURITIES_YEARS <- c(
   DTB3  = 0.25,
   DGS2  = 2.0,
   DGS5  = 5.0,
@@ -83,7 +84,12 @@ MATURITIES <- c(
   DGS30 = 30.0
 )
 
-FACTOR_NAMES <- c("EconomicLevel", "EconomicSlope", "EconomicCurvature")
+# Standard Diebold-Li (2006) decay parameter:
+# lambda = 0.0609 when maturity is in MONTHS -> 0.0609 * 12 = 0.7308 when in YEARS
+# (Maximizes curvature loading at 30 months = 2.5 years)
+DNS_LAMBDA_YEARS <- 0.0609 * 12
+
+FACTOR_NAMES    <- c("EconomicLevel", "EconomicSlope", "EconomicCurvature")
 VOLATILITY_NAME <- "Volatility"
 
 N_YIELDS  <- length(YIELD_NAMES)
@@ -101,19 +107,32 @@ if (!file.exists(DATA_FILE)) {
 cat("\nLoading sequence data and auditing sample size...\n")
 load(DATA_FILE)
 
-# Sample Breakdown Audit
 n_tr  <- if (exists("Y_yield_train")) nrow(Y_yield_train) else 0
 n_va  <- if (exists("Y_yield_valid")) nrow(Y_yield_valid) else 0
 n_te  <- if (exists("Y_yield_test"))  nrow(Y_yield_test)  else 0
 total_seq_obs <- n_tr + n_va + n_te
 
-cat(sprintf("Sample Audit: Train=%d, Valid=%d, Test=%d | Sum = %d\n", 
-            n_tr, n_va, n_te, total_seq_obs))
-
-if (total_seq_obs == 739) {
-  cat("Note: 739 effective forecast observations derived from 742 raw monthly records ")
-  cat("due to L=3 sequence lag initialization (742 - 3 = 739).\n")
+# Detect sequence lookback length L if saved in X_seq_train, otherwise default L = 3
+L_lags <- if (exists("X_seq_train") && length(dim(X_seq_train)) == 3) {
+  dim(X_seq_train)[2]
+} else {
+  3L
 }
+
+raw_monthly_obs <- total_seq_obs + L_lags
+
+sample_audit <- data.frame(
+  Raw_Monthly_Records   = raw_monthly_obs,
+  Lookback_Lags_Dropped = L_lags,
+  Effective_Sequences   = total_seq_obs,
+  Train_Obs             = n_tr,
+  Valid_Obs             = n_va,
+  Test_Obs              = n_te,
+  stringsAsFactors      = FALSE
+)
+
+cat(sprintf("Sample Audit: Raw=%d | Dropped (L=%d)=%d | Effective Sum = %d (Train=%d, Valid=%d, Test=%d)\n",
+            raw_monthly_obs, L_lags, L_lags, total_seq_obs, n_tr, n_va, n_te))
 
 
 ###############################################################
@@ -171,10 +190,108 @@ colnames(Y_vol_test_matrix)  <- VOLATILITY_NAME
 
 
 ###############################################################
-# 6. LOAD MODEL PREDICTION FILES & SANITIZE NUMERICS
+# 6. RECONSTRUCT VERIFIED YIELD LEVELS (TRAIN, VALID, TEST)
 ###############################################################
 
-cat("\nLoading model prediction files...\n")
+cat("\nVerifying yield level series for DNS & financial backtesting...\n")
+
+# Helper to find yield level matrices in 04_SequenceData.RData
+find_level_matrix <- function(candidate_names, expected_rows, expected_cols) {
+  for (nm in candidate_names) {
+    if (exists(nm, envir = .GlobalEnv, inherits = FALSE)) {
+      obj <- to_matrix(get(nm, envir = .GlobalEnv, inherits = FALSE))
+      storage.mode(obj) <- "numeric"
+      if (!is.null(obj) && nrow(obj) == expected_rows && ncol(obj) == expected_cols) {
+        colnames(obj) <- YIELD_NAMES
+        return(obj)
+      }
+    }
+  }
+  return(NULL)
+}
+
+Y_level_train <- find_level_matrix(
+  c("Y_yield_train_level", "Y_train_level", "yield_level_train", "Y_level_train"),
+  n_tr, N_YIELDS
+)
+Y_level_valid <- find_level_matrix(
+  c("Y_yield_valid_level", "Y_valid_level", "yield_level_valid", "Y_level_valid"),
+  n_va, N_YIELDS
+)
+Y_level_test <- find_level_matrix(
+  c("Y_yield_test_level", "Y_test_level", "yield_level_test", "Y_level_test"),
+  n_te, N_YIELDS
+)
+
+# If full raw yield level series exists (742 or 739 rows), slice consistently
+if (is.null(Y_level_train) || is.null(Y_level_valid) || is.null(Y_level_test)) {
+  raw_level_candidates <- c("Y_yield_level", "yield_levels", "yield_data", "df_yields", "raw_yields")
+  for (nm in raw_level_candidates) {
+    if (exists(nm, envir = .GlobalEnv, inherits = FALSE)) {
+      raw_obj <- get(nm, envir = .GlobalEnv, inherits = FALSE)
+      if (is.data.frame(raw_obj) && all(YIELD_NAMES %in% names(raw_obj))) {
+        raw_mat <- as.matrix(raw_obj[, YIELD_NAMES])
+      } else {
+        raw_mat <- to_matrix(raw_obj)
+      }
+      storage.mode(raw_mat) <- "numeric"
+      if (!is.null(raw_mat) && ncol(raw_mat) == N_YIELDS) {
+        if (nrow(raw_mat) == raw_monthly_obs) {
+          # Drop initial L_lags to align with effective sequence targets
+          eff_mat <- raw_mat[(L_lags + 1):raw_monthly_obs, , drop = FALSE]
+        } else if (nrow(raw_mat) == total_seq_obs) {
+          eff_mat <- raw_mat
+        } else {
+          eff_mat <- NULL
+        }
+        if (!is.null(eff_mat)) {
+          Y_level_train <- eff_mat[1:n_tr, , drop = FALSE]
+          Y_level_valid <- eff_mat[(n_tr + 1):(n_tr + n_va), , drop = FALSE]
+          Y_level_test  <- eff_mat[(n_tr + n_va + 1):total_seq_obs, , drop = FALSE]
+          colnames(Y_level_train) <- colnames(Y_level_valid) <- colnames(Y_level_test) <- YIELD_NAMES
+          break
+        }
+      }
+    }
+  }
+}
+
+# Reconstruct test levels sequentially from last known validation level + realized test changes
+if (is.null(Y_level_test) && !is.null(Y_level_valid)) {
+  last_va <- Y_level_valid[nrow(Y_level_valid), ]
+  Y_level_test <- matrix(NA_real_, nrow = n_te, ncol = N_YIELDS)
+  colnames(Y_level_test) <- YIELD_NAMES
+  for (i in seq_len(n_te)) {
+    Y_level_test[i, ] <- if (i == 1) {
+      last_va + Y_yield_test_matrix[1, ]
+    } else {
+      Y_level_test[i - 1, ] + Y_yield_test_matrix[i, ]
+    }
+  }
+}
+
+# Pre-decision yield levels at time t-1 (used as base for t -> t+1 forecasts)
+if (!is.null(Y_level_valid) && !is.null(Y_level_test)) {
+  current_yield_matrix <- rbind(
+    Y_level_valid[nrow(Y_level_valid), , drop = FALSE],
+    Y_level_test[1:(n_te - 1), , drop = FALSE]
+  )
+  colnames(current_yield_matrix) <- YIELD_NAMES
+  cat("Verified historical yield levels successfully aligned (no synthetic fallback used).\n")
+} else {
+  stop(paste(
+    "CRITICAL AUDIT ERROR: Historical yield level matrices were not found in", DATA_FILE,
+    "\nCannot compute accurate Dynamic Nelson-Siegel forecasts or bond returns without actual yield levels.",
+    "\nPlease ensure 04_SequenceData.RData exports Y_yield_train_level, Y_yield_valid_level, and Y_yield_test_level."
+  ))
+}
+
+
+###############################################################
+# 7. LOAD MODEL PREDICTION FILES & AUDIT NUMERICAL ADJUSTMENTS
+###############################################################
+
+cat("\nLoading model prediction files and auditing numerical bounds...\n")
 if (!file.exists(UNIFORM_FILE)) stop(paste("Missing prediction file:", UNIFORM_FILE))
 if (!file.exists(ENTROPY_FILE)) stop(paste("Missing prediction file:", ENTROPY_FILE))
 if (!file.exists(PER_FILE))     stop(paste("Missing prediction file:", PER_FILE))
@@ -183,7 +300,10 @@ load(UNIFORM_FILE)
 load(ENTROPY_FILE)
 load(PER_FILE)
 
-extract_prediction_component <- function(prediction_object, component_name, expected_rows, max_bound = 5.0) {
+numeric_audit_log <- data.frame()
+
+extract_prediction_component <- function(prediction_object, model_label, component_name,
+                                         expected_rows, max_bound = NULL) {
   if (is.null(prediction_object)) {
     stop(paste("Prediction object is NULL for:", component_name))
   }
@@ -203,107 +323,134 @@ extract_prediction_component <- function(prediction_object, component_name, expe
     stop(paste(component_name, "has", nrow(value), "rows but expected", expected_rows))
   }
   
-  # Numerical stability adjustment: replace non-finite values and cap implausible outliers
-  value[!is.finite(value)] <- 0
+  n_nonfinite <- sum(!is.finite(value))
+  if (n_nonfinite > 0) {
+    warning(sprintf("[%s - %s] Replaced %d non-finite values with 0.", model_label, component_name, n_nonfinite))
+    value[!is.finite(value)] <- 0
+  }
   
-  # Bound extreme changes to prevent mathematical exploding returns (>500 bps/month)
-  value <- pmax(pmin(value, max_bound), -max_bound)
+  n_clipped <- 0L
+  if (!is.null(max_bound) && is.finite(max_bound)) {
+    n_clipped <- sum(abs(value) > max_bound)
+    if (n_clipped > 0) {
+      message(sprintf("[%s - %s] Capped %d entries exceeding +/-%.2f.",
+                      model_label, component_name, n_clipped, max_bound))
+      value <- pmax(pmin(value, max_bound), -max_bound)
+    }
+  }
+  
+  numeric_audit_log <<- rbind(
+    numeric_audit_log,
+    data.frame(
+      Model          = model_label,
+      Component      = component_name,
+      Total_Cells    = length(value),
+      NonFinite_Fix  = n_nonfinite,
+      Outliers_Fixed = n_clipped,
+      Min_Val        = min(value),
+      Max_Val        = max(value),
+      stringsAsFactors = FALSE
+    )
+  )
+  
   value
 }
 
 n_test_rows <- nrow(Y_yield_test_matrix)
 
-uniform_yield  <- extract_prediction_component(prediction_uniform, "Affine_Pricing", n_test_rows)
-uniform_factor <- extract_prediction_component(prediction_uniform, "Affine_Factors", n_test_rows)
-uniform_vol    <- extract_prediction_component(prediction_uniform, "Volatility", n_test_rows)
+# Extract raw unclipped predictions first so all metrics reflect true model outputs
+uniform_yield  <- extract_prediction_component(prediction_uniform, "Uniform", "Affine_Pricing", n_test_rows, max_bound = NULL)
+uniform_factor <- extract_prediction_component(prediction_uniform, "Uniform", "Affine_Factors", n_test_rows, max_bound = NULL)
+uniform_vol    <- extract_prediction_component(prediction_uniform, "Uniform", "Volatility",     n_test_rows, max_bound = NULL)
 
-entropy_yield  <- extract_prediction_component(prediction_entropy, "Affine_Pricing", n_test_rows)
-entropy_factor <- extract_prediction_component(prediction_entropy, "Affine_Factors", n_test_rows)
-entropy_vol    <- extract_prediction_component(prediction_entropy, "Volatility", n_test_rows)
+entropy_yield  <- extract_prediction_component(prediction_entropy, "Entropy", "Affine_Pricing", n_test_rows, max_bound = NULL)
+entropy_factor <- extract_prediction_component(prediction_entropy, "Entropy", "Affine_Factors", n_test_rows, max_bound = NULL)
+entropy_vol    <- extract_prediction_component(prediction_entropy, "Entropy", "Volatility",     n_test_rows, max_bound = NULL)
 
-PER_yield      <- extract_prediction_component(prediction_PER, "Affine_Pricing", n_test_rows)
-PER_factor     <- extract_prediction_component(prediction_PER, "Affine_Factors", n_test_rows)
-PER_vol        <- extract_prediction_component(prediction_PER, "Volatility", n_test_rows)
+PER_yield      <- extract_prediction_component(prediction_PER,     "PER",     "Affine_Pricing", n_test_rows, max_bound = NULL)
+PER_factor     <- extract_prediction_component(prediction_PER,     "PER",     "Affine_Factors", n_test_rows, max_bound = NULL)
+PER_vol        <- extract_prediction_component(prediction_PER,     "PER",     "Volatility",     n_test_rows, max_bound = NULL)
 
 colnames(uniform_yield)  <- colnames(entropy_yield) <- colnames(PER_yield) <- YIELD_NAMES
 colnames(uniform_factor) <- colnames(entropy_factor) <- colnames(PER_factor) <- FACTOR_NAMES
 colnames(uniform_vol)    <- colnames(entropy_vol) <- colnames(PER_vol) <- VOLATILITY_NAME
 
+print(numeric_audit_log)
+
 
 ###############################################################
-# 7. FIT RIGOROUS BENCHMARKS (RANDOM WALK & DIEBOLD-LI DNS)
+# 8. FIT RIGOROUS BENCHMARKS (RANDOM WALK & DIEBOLD-LI DNS)
 ###############################################################
 
-cat("\nFitting Rigorous Classical Benchmarks (Random Walk & Diebold-Li DNS)...\n")
+cat("\nFitting Classical Benchmarks (Random Walk & Diebold-Li DNS on Yield Levels)...\n")
 
-# Benchmark 1: Random Walk (Zero yield change forecast)
+# Benchmark 1: Random Walk on Yield Levels (E[y_{t+1} | F_t] = y_t => E[Delta y_{t+1}] = 0)
 rw_yield <- matrix(0, nrow = n_test_rows, ncol = N_YIELDS)
 colnames(rw_yield) <- YIELD_NAMES
 
-# Benchmark 2: Calibrated Diebold-Li Dynamic Nelson-Siegel (DNS)
-fit_dns_benchmark <- function(Y_train, Y_test, mats = MATURITIES, lambda = 0.0609) {
-  # Compute exact factor loading matrix for maturities in years
-  tau <- as.numeric(mats)
-  x <- lambda * tau
-  l1 <- rep(1, length(tau))
-  l2 <- (1 - exp(-x)) / x
-  l3 <- l2 - exp(-x)
-  L <- cbind(l1, l2, l3)
+# Benchmark 2: Diebold & Li (2006) Dynamic Nelson-Siegel (DNS)
+# Fitted strictly on YIELD LEVELS (Train + Valid), forecasting 1-step-ahead level
+# via VAR(1) on latent factors (beta_1, beta_2, beta_3), then converting to yield change:
+#   Delta_hat_y_{t+1} = L %*% hat_beta_{t+1|t} - y_t
+fit_dns_benchmark <- function(Y_lvl_hist, Y_lvl_base_test, mats_years = MATURITIES_YEARS,
+                              lambda = DNS_LAMBDA_YEARS) {
+  tau <- as.numeric(mats_years)
+  x   <- lambda * tau
+  l1  <- rep(1, length(tau))
+  l2  <- (1 - exp(-x)) / x
+  l3  <- l2 - exp(-x)
+  L   <- cbind(l1, l2, l3)  # 6 x 3 factor loading matrix
   
-  # Step 1: Fit DNS latent factors (Level, Slope, Curvature) via OLS per cross-section
-  beta_train <- t(apply(Y_train, 1, function(y) {
-    res <- tryCatch(qr.solve(L, y), error = function(e) rep(NA, 3))
-    res
+  # Step 1: Extract historical DNS factors (Level, Slope, Curvature) from yield LEVELS
+  beta_hist <- t(apply(Y_lvl_hist, 1, function(y) {
+    as.numeric(qr.solve(L, y))
   }))
   
-  beta_test <- t(apply(Y_test, 1, function(y) {
-    res <- tryCatch(qr.solve(L, y), error = function(e) rep(NA, 3))
-    res
-  }))
+  # Step 2: Estimate VAR(1) on historical DNS latent factors (no test data leakage)
+  n_h <- nrow(beta_hist)
+  X_var <- cbind(1, beta_hist[1:(n_h - 1), , drop = FALSE])
+  Y_var <- beta_hist[2:n_h, , drop = FALSE]
+  fit_var <- lm.fit(x = X_var, y = Y_var)
+  coef_mat <- fit_var$coefficients  # 4 x 3
   
-  # Impute any estimation failures safely
-  for (k in 1:3) {
-    beta_train[is.na(beta_train[, k]), k] <- mean(beta_train[, k], na.rm = TRUE)
-    beta_test[is.na(beta_test[, k]), k]   <- mean(beta_test[, k], na.rm = TRUE)
-  }
+  # Step 3: Recursive 1-step-ahead out-of-sample forecasting on test set
+  pred_diff <- matrix(0, nrow = nrow(Y_lvl_base_test), ncol = ncol(Y_lvl_base_test))
   
-  # Step 2: Fit VAR(1) dynamics on training latent factor series
-  n_tr <- nrow(beta_train)
-  fit_var <- tryCatch(
-    lm.fit(x = cbind(1, beta_train[1:(n_tr - 1), ]), y = beta_train[2:n_tr, ]),
-    error = function(e) NULL
-  )
-  
-  pred_diff <- matrix(0, nrow = nrow(Y_test), ncol = ncol(Y_test))
-  
-  if (!is.null(fit_var) && !any(is.na(fit_var$coefficients))) {
-    coef_mat <- fit_var$coefficients
-    for (i in seq_len(nrow(Y_test))) {
-      prev_beta <- if (i == 1) beta_train[n_tr, ] else beta_test[i - 1, ]
-      next_beta <- as.numeric(c(1, prev_beta) %*% coef_mat)
-      
-      pred_level <- as.numeric(next_beta %*% t(L))
-      prev_level <- if (i == 1) Y_train[n_tr, ] else Y_test[i - 1, ]
-      
-      pred_diff[i, ] <- pred_level - prev_level
-    }
+  for (i in seq_len(nrow(Y_lvl_base_test))) {
+    # Current observed yield level y_t at decision time t
+    y_curr <- Y_lvl_base_test[i, ]
+    beta_curr <- as.numeric(qr.solve(L, y_curr))
+    
+    # 1-step-ahead factor forecast: hat_beta_{t+1|t}
+    beta_next_hat <- as.numeric(c(1, beta_curr) %*% coef_mat)
+    
+    # Reconstruct predicted yield level hat_y_{t+1|t} and implied yield change
+    y_next_hat <- as.numeric(L %*% beta_next_hat)
+    pred_diff[i, ] <- y_next_hat - y_curr
   }
   
   pred_diff[!is.finite(pred_diff)] <- 0
-  colnames(pred_diff) <- colnames(Y_test)
+  colnames(pred_diff) <- colnames(Y_lvl_base_test)
   pred_diff
 }
 
-dns_yield <- tryCatch({
-  fit_dns_benchmark(Y_yield_train_matrix, Y_yield_test_matrix)
-}, error = function(e) {
-  warning("DNS benchmark fitting encountered issue; applying fall-back zero-mean forecast.")
-  matrix(0, nrow = n_test_rows, ncol = N_YIELDS)
-})
+# Combine Train + Valid yield levels for DNS parameter estimation (strictly pre-test)
+Y_level_in_sample <- if (!is.null(Y_level_train)) {
+  rbind(Y_level_train, Y_level_valid)
+} else {
+  Y_level_valid
+}
+
+dns_yield <- fit_dns_benchmark(
+  Y_lvl_hist      = Y_level_in_sample,
+  Y_lvl_base_test = current_yield_matrix,
+  mats_years      = MATURITIES_YEARS,
+  lambda          = DNS_LAMBDA_YEARS
+)
 
 
 ###############################################################
-# 8. AGGREGATE PREDICTION LISTS
+# 9. AGGREGATE PREDICTION LISTS
 ###############################################################
 
 yield_predictions <- list(
@@ -328,7 +475,7 @@ vol_predictions <- list(
 
 
 ###############################################################
-# 9. METRIC COMPUTATION FUNCTIONS (NA-SAFE & ROBUST)
+# 10. METRIC COMPUTATION FUNCTIONS (NA-SAFE & ROBUST)
 ###############################################################
 
 RMSE <- function(actual, predicted) {
@@ -343,10 +490,11 @@ MAE <- function(actual, predicted) {
   mean(abs(actual[keep] - predicted[keep]))
 }
 
-MAPE <- function(actual, predicted) {
-  keep <- is.finite(actual) & is.finite(predicted) & (abs(actual) > 1e-4)
+# Directional Accuracy (%) on non-zero yield changes
+DirAcc <- function(actual, predicted) {
+  keep <- is.finite(actual) & is.finite(predicted) & (abs(actual) > 1e-8)
   if (!any(keep)) return(NA_real_)
-  mean(abs((actual[keep] - predicted[keep]) / actual[keep])) * 100
+  mean(sign(actual[keep]) == sign(predicted[keep])) * 100
 }
 
 Bias <- function(actual, predicted) {
@@ -363,10 +511,10 @@ safe_mean <- function(x) {
 
 
 ###############################################################
-# 10. EVALUATE YIELD FORECASTS & COMPUTE RMSE REGRET
+# 11. EVALUATE YIELD FORECASTS & COMPUTE RMSE REGRET / THEIL U
 ###############################################################
 
-cat("\nEvaluating Yield Forecasts & Computing Corrected RMSE Regret...\n")
+cat("\nEvaluating Yield Forecasts, RMSE Regret, and Theil's U...\n")
 
 results_yield <- data.frame()
 
@@ -375,23 +523,28 @@ for (model_name in names(yield_predictions)) {
   for (j in seq_len(N_YIELDS)) {
     act  <- Y_yield_test_matrix[, j]
     pred <- pred_mat[, j]
+    rw_p <- rw_yield[, j]
+    
+    rmse_val <- RMSE(act, pred)
+    rw_rmse  <- RMSE(act, rw_p)
+    
     results_yield <- rbind(
       results_yield,
       data.frame(
-        Model    = model_name,
-        Maturity = YIELD_NAMES[j],
-        RMSE     = RMSE(act, pred),
-        MAE      = MAE(act, pred),
-        MAPE     = MAPE(act, pred),
-        Bias     = Bias(act, pred),
+        Model       = model_name,
+        Maturity    = YIELD_NAMES[j],
+        RMSE        = rmse_val,
+        MAE         = MAE(act, pred),
+        Theil_U     = rmse_val / rw_rmse,
+        Dir_Acc_Pct = DirAcc(act, pred),
+        Bias        = Bias(act, pred),
         stringsAsFactors = FALSE
       )
     )
   }
 }
 
-# Corrected RMSE Regret calculation: Regret = RMSE_m,j - min_k(RMSE_k,j)
-# Guarantees the best model per maturity achieves exactly 0.0000 Regret
+# Zero-min baseline RMSE Regret per maturity
 results_yield <- results_yield %>%
   dplyr::group_by(Maturity) %>%
   dplyr::mutate(RMSE_Regret = RMSE - min(RMSE, na.rm = TRUE)) %>%
@@ -399,7 +552,7 @@ results_yield <- results_yield %>%
 
 
 ###############################################################
-# 11. EVALUATE FACTOR & VOLATILITY FORECASTS
+# 12. EVALUATE FACTOR & VOLATILITY FORECASTS
 ###############################################################
 
 results_factor <- data.frame()
@@ -441,7 +594,7 @@ for (model_name in names(vol_predictions)) {
 
 
 ###############################################################
-# 12. AFFINE CONSISTENCY & SHAPE FIDELITY
+# 13. AFFINE CONSISTENCY & SHAPE FIDELITY
 ###############################################################
 
 cat("\nEvaluating Affine Consistency & Yield Curve Shape Fidelity...\n")
@@ -472,17 +625,15 @@ for (model_name in c("Uniform", "Entropy", "PER")) {
 
 
 ###############################################################
-# 13. DIEBOLD--MARIANO TESTS WITH NEWEY-WEST HAC ADJUSTMENT
+# 14. DIEBOLD--MARIANO TESTS (TIME-ALIGNED NW HAC)
 ###############################################################
 
-cat("\nRunning Diebold-Mariano Tests (Newey-West NW HAC, h=5)...\n")
+cat("\nRunning Diebold-Mariano Tests (Newey-West NW HAC, lag=5)...\n")
 
-DM_test_nw <- function(actual, pred1, pred2, h = 5) {
-  e1 <- as.numeric(actual - pred1)
-  e2 <- as.numeric(actual - pred2)
-  valid <- is.finite(e1) & is.finite(e2)
-  
-  d <- (e1[valid])^2 - (e2[valid])^2
+# Tests loss differential time series d_t = L(e_{1,t}) - L(e_{2,t}) without
+# concatenating across maturity boundaries
+DM_test_series <- function(d_vec, h = 5) {
+  d <- as.numeric(d_vec[is.finite(d_vec)])
   if (length(d) < 10) return(data.frame(DM = NA_real_, p_value = NA_real_))
   
   fit <- lm(d ~ 1)
@@ -514,25 +665,37 @@ for (i in seq_along(model_pairs)) {
   m1 <- model_pairs[[i]][1]
   m2 <- model_pairs[[i]][2]
   
-  act <- as.vector(Y_yield_test_matrix)
-  pr1 <- as.vector(yield_predictions[[m1]])
-  pr2 <- as.vector(yield_predictions[[m2]])
+  e1_mat <- Y_yield_test_matrix - yield_predictions[[m1]]
+  e2_mat <- Y_yield_test_matrix - yield_predictions[[m2]]
   
-  res <- DM_test_nw(act, pr1, pr2, h = 5)
-  res$Model_1 <- m1
-  res$Model_2 <- m2
-  DM_summary_list[[i]] <- res
+  # Cross-maturity average squared error differential at each month t (preserves time order)
+  d_panel <- rowMeans(e1_mat^2 - e2_mat^2, na.rm = TRUE)
+  res <- DM_test_series(d_panel, h = 5)
+  res$Maturity <- "Panel_Mean"
+  res$Model_1  <- m1
+  res$Model_2  <- m2
+  DM_summary_list[[length(DM_summary_list) + 1]] <- res
+  
+  # Individual maturity DM tests
+  for (j in seq_len(N_YIELDS)) {
+    d_mat <- e1_mat[, j]^2 - e2_mat[, j]^2
+    res_j <- DM_test_series(d_mat, h = 5)
+    res_j$Maturity <- YIELD_NAMES[j]
+    res_j$Model_1  <- m1
+    res_j$Model_2  <- m2
+    DM_summary_list[[length(DM_summary_list) + 1]] <- res_j
+  }
 }
 
 DM_summary <- dplyr::bind_rows(DM_summary_list) %>%
-  dplyr::select(Model_1, Model_2, DM, p_value)
+  dplyr::select(Maturity, Model_1, Model_2, DM, p_value)
 
 
 ###############################################################
-# 14. DETAILED TEST FORECASTS & CURRENT YIELD CONSTRUCTION
+# 15. DETAILED TEST FORECASTS & CURRENT YIELD CONSTRUCTION
 ###############################################################
 
-cat("\nConstructing Detailed Forecasts and Current Yield Objects...\n")
+cat("\nConstructing Detailed Forecasts and Verified Current Yield Objects...\n")
 
 find_test_dates <- function(n_expected) {
   candidate_names <- c("test_dates", "dates_test", "Date_test", "date_test", "dates")
@@ -543,7 +706,7 @@ find_test_dates <- function(n_expected) {
       if (!is.null(d) && length(d) == n_expected && sum(!is.na(d)) > 0) return(d)
     }
   }
-  as.Date(seq.Date(from = as.Date("2021-04-01"), by = "month", length.out = n_expected))
+  stop("CRITICAL AUDIT ERROR: Exact test_dates vector not found in 04_SequenceData.RData.")
 }
 
 test_dates <- find_test_dates(n_test_rows)
@@ -569,28 +732,6 @@ test_yield_predictions <- dplyr::bind_rows(
   })
 )
 
-# Build Current Yield Levels for 15_financial_decision.R
-last_valid_yield <- if (exists("Y_yield_valid_level")) {
-  tail(Y_yield_valid_level, 1)
-} else {
-  rep(4.00, N_YIELDS)
-}
-
-current_yield_matrix <- matrix(NA_real_, nrow = n_test_rows, ncol = N_YIELDS)
-colnames(current_yield_matrix) <- YIELD_NAMES
-
-for (i in seq_len(n_test_rows)) {
-  if (i == 1) {
-    current_yield_matrix[i, ] <- as.numeric(last_valid_yield)
-  } else {
-    prev_level  <- current_yield_matrix[i - 1, ]
-    change_step <- Y_yield_test_matrix[i - 1, ]
-    prev_level[!is.finite(prev_level)]   <- 4.00
-    change_step[!is.finite(change_step)] <- 0.00
-    current_yield_matrix[i, ] <- prev_level + change_step
-  }
-}
-
 current_yield <- data.frame(
   TestIndex = seq_len(n_test_rows),
   Date      = test_dates,
@@ -600,24 +741,29 @@ current_yield <- data.frame(
 
 
 ###############################################################
-# 15. SAVE EVALUATION ARTIFACTS
+# 16. SAVE EVALUATION ARTIFACTS
 ###############################################################
 
-cat("\nSaving evaluation artifacts to disk...\n")
+cat("\nSaving verified evaluation artifacts to disk...\n")
 
 Final_Table <- results_yield %>%
   dplyr::group_by(Model) %>%
   dplyr::summarise(
-    Mean_RMSE   = safe_mean(RMSE),
-    Mean_MAE    = safe_mean(MAE),
-    Mean_MAPE   = safe_mean(MAPE),
-    Mean_Bias   = safe_mean(Bias),
-    Mean_Regret = safe_mean(RMSE_Regret),
-    .groups     = "drop"
+    Mean_RMSE       = safe_mean(RMSE),
+    Mean_MAE        = safe_mean(MAE),
+    Mean_Theil_U    = safe_mean(Theil_U),
+    Mean_DirAcc_Pct = safe_mean(Dir_Acc_Pct),
+    Mean_Bias       = safe_mean(Bias),
+    Mean_Regret     = safe_mean(RMSE_Regret),
+    .groups         = "drop"
   ) %>%
   dplyr::arrange(Mean_RMSE)
 
+print(Final_Table)
+
 save(
+  sample_audit,
+  numeric_audit_log,
   results_yield,
   results_factor,
   results_vol,
@@ -631,13 +777,16 @@ save(
   test_yield_predictions,
   current_yield,
   Y_yield_test_matrix,
+  Y_level_test,
   test_dates,
   file = file.path(OUTPUT_DIR, DETAILED_OUTPUT_FILE)
 )
 
-# Export summary CSVs
-write.csv(results_yield, file.path(OUTPUT_DIR, "11_Yield_RMSE_by_Maturity.csv"), row.names = FALSE)
-write.csv(Final_Table, file.path(OUTPUT_DIR, "11_Model_Performance.csv"), row.names = FALSE)
+write.csv(sample_audit,      file.path(OUTPUT_DIR, "11_Sample_Audit.csv"),          row.names = FALSE)
+write.csv(numeric_audit_log, file.path(OUTPUT_DIR, "11_Numeric_Audit_Log.csv"),     row.names = FALSE)
+write.csv(results_yield,     file.path(OUTPUT_DIR, "11_Yield_RMSE_by_Maturity.csv"), row.names = FALSE)
+write.csv(Final_Table,       file.path(OUTPUT_DIR, "11_Model_Performance.csv"),     row.names = FALSE)
+write.csv(DM_summary,        file.path(OUTPUT_DIR, "11_DM_Tests_NW.csv"),           row.names = FALSE)
 
 cat("\n============================================================\n")
 cat("11_evaluation.R COMPLETED SUCCESSFULLY\n")

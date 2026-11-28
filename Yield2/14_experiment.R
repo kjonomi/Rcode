@@ -19,10 +19,11 @@
 #   11_Evaluation_Results.RData
 #
 # Methodological Fixes:
+#   - Propagates sample_audit (742 raw vs. 739 effective) & numeric_audit_log.
 #   - Reconciles model rankings across aggregate & maturity tables.
-#   - Audits sequence data length consistency (742 raw vs. 739 windowed obs).
 #   - Enforces zero-min baseline RMSE Regret per maturity.
-#   - Generates fully namespaced exports, plots, and DM tests.
+#   - Computes relative RMSE gains vs. Uniform, Random Walk, and DNS.
+#   - Prevents variable collision with test yield levels (current_yield).
 #
 ###############################################################
 
@@ -93,10 +94,9 @@ if (!dir.exists(OUTPUT_DIR)) {
   )
 }
 
-# Search for evaluation file in root or Evaluation_Results/
 candidate_files <- c(
-  "11_Evaluation_Results.RData",
-  file.path("Evaluation_Results", "11_Evaluation_Results.RData")
+  file.path("Evaluation_Results", "11_Evaluation_Results.RData"),
+  "11_Evaluation_Results.RData"
 )
 
 RESULTS_FILE <- candidate_files[file.exists(candidate_files)][1]
@@ -112,16 +112,11 @@ cat("Loading evaluation results from:", RESULTS_FILE, "\n")
 
 
 ###############################################################
-# 2. LOAD EVALUATION RESULTS
+# 2. LOAD EVALUATION RESULTS & AUDIT METADATA
 ###############################################################
 
 results_env <- new.env(parent = emptyenv())
 load(RESULTS_FILE, envir = results_env)
-
-
-###############################################################
-# 3. CHECK REQUIRED OBJECTS
-###############################################################
 
 required_objects <- c(
   "results_yield",
@@ -148,11 +143,6 @@ if (length(missing_objects) > 0L) {
   )
 }
 
-
-###############################################################
-# 4. COPY OBJECTS FROM RESULTS ENVIRONMENT
-###############################################################
-
 results_yield  <- get("results_yield", envir = results_env)
 results_factor <- get("results_factor", envir = results_env)
 results_vol    <- get("results_vol", envir = results_env)
@@ -161,9 +151,34 @@ DM_summary <- if (exists("DM_summary", envir = results_env)) {
   get("DM_summary", envir = results_env)
 } else NULL
 
+sample_audit <- if (exists("sample_audit", envir = results_env)) {
+  get("sample_audit", envir = results_env)
+} else NULL
+
+numeric_audit_log <- if (exists("numeric_audit_log", envir = results_env)) {
+  get("numeric_audit_log", envir = results_env)
+} else NULL
+
+if (!is.null(sample_audit)) {
+  cat(sprintf(
+    "Verified Sample Audit: Raw=%d | Lags Dropped=%d | Effective=%d (Train=%d, Valid=%d, Test=%d)\n",
+    sample_audit$Raw_Monthly_Records,
+    sample_audit$Lookback_Lags_Dropped,
+    sample_audit$Effective_Sequences,
+    sample_audit$Train_Obs,
+    sample_audit$Valid_Obs,
+    sample_audit$Test_Obs
+  ))
+  readr::write_csv(sample_audit, file.path(OUTPUT_DIR, "14_Sample_Audit.csv"))
+}
+
+if (!is.null(numeric_audit_log)) {
+  readr::write_csv(numeric_audit_log, file.path(OUTPUT_DIR, "14_Numeric_Audit_Log.csv"))
+}
+
 
 ###############################################################
-# 5. ROBUST HELPER FUNCTIONS (NA-PREVENTATIVE)
+# 3. ROBUST HELPER FUNCTIONS (NA-PREVENTATIVE)
 ###############################################################
 
 safe_mean <- function(x) {
@@ -196,7 +211,7 @@ normalize_method <- function(x) {
 
 
 ###############################################################
-# 6. CANONICAL STRATEGY ORDER & MATURITY MAPPING
+# 4. CANONICAL STRATEGY ORDER & MATURITY MAPPING
 ###############################################################
 
 sampling_strategy_order <- c(
@@ -211,7 +226,7 @@ yield_maturity_order <- c("DTB3", "DGS2", "DGS5", "DGS7", "DGS10", "DGS30")
 
 
 ###############################################################
-# 7. VALIDATE METRICS & RE-CALIBRATE ZERO-MIN RMSE REGRET
+# 5. VALIDATE METRICS & RE-CALIBRATE ZERO-MIN RMSE REGRET
 ###############################################################
 
 if (!is.data.frame(results_yield)) {
@@ -225,19 +240,22 @@ if (length(missing_yield_columns) > 0L) {
   stop(paste0("results_yield is missing columns: ", paste(missing_yield_columns, collapse = ", ")))
 }
 
-numeric_yield_columns <- intersect(c("RMSE", "MAE", "MAPE", "Bias", "RMSE_Regret"), names(results_yield))
+numeric_yield_columns <- intersect(
+  c("RMSE", "MAE", "MAPE", "Theil_U", "Dir_Acc_Pct", "Bias", "RMSE_Regret"),
+  names(results_yield)
+)
+
 for (col in numeric_yield_columns) {
   results_yield[[col]] <- suppressWarnings(as.numeric(results_yield[[col]]))
 }
 
-# Normalize model names across the raw yield metrics table
 results_yield <- results_yield %>%
   dplyr::mutate(
     Model = normalize_method(Model),
     SamplingStrategy = Model
   )
 
-# Enforce exact Zero-Min RMSE Regret per maturity (Addressing Reviewer 2, Comment 2/3)
+# Enforce exact Zero-Min RMSE Regret per maturity
 if ("Maturity" %in% names(results_yield)) {
   results_yield <- results_yield %>%
     dplyr::group_by(Maturity) %>%
@@ -249,15 +267,16 @@ if ("Maturity" %in% names(results_yield)) {
 
 
 ###############################################################
-# 8. COMPUTE RECONCILED YIELD-FORECASTING SUMMARY
+# 6. COMPUTE RECONCILED YIELD-FORECASTING SUMMARY
 ###############################################################
 
-current_yield <- results_yield %>%
+yield_strategy_summary <- results_yield %>%
   dplyr::group_by(Model, SamplingStrategy) %>%
   dplyr::summarise(
     RMSE        = safe_mean(RMSE),
     MAE         = safe_mean(MAE),
-    MAPE        = if ("MAPE" %in% names(results_yield)) safe_mean(MAPE) else NA_real_,
+    Theil_U     = if ("Theil_U" %in% names(results_yield)) safe_mean(Theil_U) else NA_real_,
+    Dir_Acc_Pct = if ("Dir_Acc_Pct" %in% names(results_yield)) safe_mean(Dir_Acc_Pct) else NA_real_,
     Bias        = if ("Bias" %in% names(results_yield)) safe_mean(Bias) else NA_real_,
     RMSE_Regret = if ("RMSE_Regret" %in% names(results_yield)) safe_mean(RMSE_Regret) else NA_real_,
     .groups     = "drop"
@@ -267,24 +286,23 @@ current_yield <- results_yield %>%
     Overall_Rank = dplyr::row_number()
   )
 
-# Save reconciled current yield summary
 readr::write_csv(
-  current_yield,
-  file.path(OUTPUT_DIR, "14_Current_Yield_Summary.csv")
+  yield_strategy_summary,
+  file.path(OUTPUT_DIR, "14_Yield_Strategy_Summary.csv")
 )
 
 
 ###############################################################
-# 9. IDENTIFY BEST FORECASTING STRATEGY
+# 7. IDENTIFY BEST FORECASTING STRATEGY
 ###############################################################
 
-valid_rmse_indices <- which(is.finite(current_yield$RMSE))
+valid_rmse_indices <- which(is.finite(yield_strategy_summary$RMSE))
 
 if (length(valid_rmse_indices) > 0L) {
-  best_model_index        <- valid_rmse_indices[which.min(current_yield$RMSE[valid_rmse_indices])]
-  best_model              <- current_yield$Model[best_model_index]
-  best_sampling_strategy <- current_yield$SamplingStrategy[best_model_index]
-  best_RMSE               <- current_yield$RMSE[best_model_index]
+  best_model_index        <- valid_rmse_indices[which.min(yield_strategy_summary$RMSE[valid_rmse_indices])]
+  best_model              <- yield_strategy_summary$Model[best_model_index]
+  best_sampling_strategy <- yield_strategy_summary$SamplingStrategy[best_model_index]
+  best_RMSE               <- yield_strategy_summary$RMSE[best_model_index]
 } else {
   best_model_index        <- NA_integer_
   best_model              <- NA_character_
@@ -300,39 +318,50 @@ cat("Best Mean RMSE:", ifelse(is.na(best_RMSE), "N/A", sprintf("%.6f", best_RMSE
 
 
 ###############################################################
-# 10. MATURITY-SPECIFIC PERFORMANCE RESHAPING & RANK RECONCILIATION
+# 8. MATURITY-SPECIFIC PERFORMANCE RESHAPING & RANK RECONCILIATION
 ###############################################################
 
-maturity_rmse_long <- NULL
-maturity_best      <- NULL
+maturity_rmse_long  <- NULL
+maturity_best       <- NULL
 maturity_pivot_wide <- NULL
 
 if ("Maturity" %in% names(results_yield)) {
+  all_strategies <- unique(c(sampling_strategy_order, unique(results_yield$SamplingStrategy)))
+  all_maturities <- unique(c(yield_maturity_order, unique(as.character(results_yield$Maturity))))
+  
   maturity_rmse_long <- results_yield %>%
     dplyr::filter(is.finite(RMSE)) %>%
-    dplyr::select(Model, SamplingStrategy, Maturity, RMSE, MAE, MAPE, Bias, RMSE_Regret, dplyr::everything()) %>%
+    dplyr::select(
+      dplyr::any_of(c(
+        "Model", "SamplingStrategy", "Maturity", "RMSE", "MAE",
+        "Theil_U", "Dir_Acc_Pct", "Bias", "RMSE_Regret"
+      )),
+      dplyr::everything()
+    ) %>%
     dplyr::mutate(
-      Maturity = factor(Maturity, levels = yield_maturity_order),
-      SamplingStrategy = factor(SamplingStrategy, levels = sampling_strategy_order)
+      Maturity = factor(as.character(Maturity), levels = all_maturities),
+      SamplingStrategy = factor(as.character(SamplingStrategy), levels = all_strategies)
     ) %>%
     dplyr::arrange(Maturity, SamplingStrategy)
   
-  # Identify single top-performing model per maturity
   maturity_best <- maturity_rmse_long %>%
     dplyr::group_by(Maturity) %>%
     dplyr::slice_min(order_by = RMSE, n = 1, with_ties = FALSE) %>%
     dplyr::ungroup()
   
-  # Reshape to wide table (Maturities as columns) for publication consistency
   maturity_pivot_wide <- maturity_rmse_long %>%
+    dplyr::mutate(
+      Maturity = as.character(Maturity),
+      SamplingStrategy = as.character(SamplingStrategy)
+    ) %>%
     dplyr::select(SamplingStrategy, Maturity, RMSE) %>%
     tidyr::pivot_wider(names_from = Maturity, values_from = RMSE, names_prefix = "RMSE_") %>%
     dplyr::left_join(
-      current_yield %>% dplyr::select(SamplingStrategy, Mean_RMSE = RMSE, Overall_Rank),
+      yield_strategy_summary %>% dplyr::select(SamplingStrategy, Mean_RMSE = RMSE, Overall_Rank),
       by = "SamplingStrategy"
     ) %>%
     dplyr::arrange(Overall_Rank)
-
+  
   readr::write_csv(
     maturity_rmse_long,
     file.path(OUTPUT_DIR, "14_Yield_Metrics_by_Maturity.csv")
@@ -349,7 +378,7 @@ if ("Maturity" %in% names(results_yield)) {
 
 
 ###############################################################
-# 11. FACTOR & VOLATILITY PERFORMANCE EXPORTS
+# 9. FACTOR & VOLATILITY PERFORMANCE EXPORTS
 ###############################################################
 
 if (is.data.frame(results_factor) && "Model" %in% names(results_factor)) {
@@ -376,10 +405,10 @@ if (is.data.frame(results_vol) && "Model" %in% names(results_vol)) {
 
 
 ###############################################################
-# 12. PAIRWISE RMSE & DIEBOLD-MARIANO EXPORTS
+# 10. PAIRWISE RMSE & DIEBOLD-MARIANO EXPORTS
 ###############################################################
 
-observed_models <- unique(current_yield$SamplingStrategy)
+observed_models <- unique(yield_strategy_summary$SamplingStrategy)
 pairwise_results <- list()
 pair_counter <- 0L
 
@@ -389,8 +418,8 @@ if (length(observed_models) >= 2L) {
       m1 <- observed_models[i]
       m2 <- observed_models[j]
       
-      row1 <- current_yield %>% dplyr::filter(SamplingStrategy == m1)
-      row2 <- current_yield %>% dplyr::filter(SamplingStrategy == m2)
+      row1 <- yield_strategy_summary %>% dplyr::filter(SamplingStrategy == m1)
+      row2 <- yield_strategy_summary %>% dplyr::filter(SamplingStrategy == m2)
       
       if (nrow(row1) == 1L && nrow(row2) == 1L) {
         pair_counter <- pair_counter + 1L
@@ -419,35 +448,41 @@ if (!is.null(DM_summary) && is.data.frame(DM_summary)) {
 
 
 ###############################################################
-# 13. RELATIVE IMPROVEMENT VERSUS UNIFORM & BENCHMARKS
+# 11. RELATIVE IMPROVEMENT VERSUS UNIFORM & CLASSICAL BENCHMARKS
 ###############################################################
 
-uniform_rmse_vec <- current_yield %>%
-  dplyr::filter(SamplingStrategy == "Uniform") %>%
-  dplyr::pull(RMSE)
-
-uniform_rmse <- safe_mean(uniform_rmse_vec)
-
-if (is.finite(uniform_rmse) && uniform_rmse > 0) {
-  relative_improvement <- current_yield %>%
-    dplyr::mutate(
-      Relative_RMSE_Improvement_vs_Uniform_Pct = 100 * (uniform_rmse - RMSE) / uniform_rmse
-    )
-} else {
-  relative_improvement <- current_yield %>%
-    dplyr::mutate(
-      Relative_RMSE_Improvement_vs_Uniform_Pct = NA_real_
-    )
+get_ref_rmse <- function(df, target_name) {
+  val <- df %>%
+    dplyr::filter(SamplingStrategy == target_name) %>%
+    dplyr::pull(RMSE)
+  safe_mean(val)
 }
 
-readr::write_csv(relative_improvement, file.path(OUTPUT_DIR, "14_Relative_RMSE_Improvement_vs_Uniform.csv"))
+uniform_rmse <- get_ref_rmse(yield_strategy_summary, "Uniform")
+rw_rmse      <- get_ref_rmse(yield_strategy_summary, "RandomWalk")
+dns_rmse     <- get_ref_rmse(yield_strategy_summary, "DNS")
+
+relative_improvement <- yield_strategy_summary %>%
+  dplyr::mutate(
+    Rel_RMSE_Gain_vs_Uniform_Pct = if (is.finite(uniform_rmse) && uniform_rmse > 0) {
+      100 * (uniform_rmse - RMSE) / uniform_rmse
+    } else NA_real_,
+    Rel_RMSE_Gain_vs_RW_Pct = if (is.finite(rw_rmse) && rw_rmse > 0) {
+      100 * (rw_rmse - RMSE) / rw_rmse
+    } else NA_real_,
+    Rel_RMSE_Gain_vs_DNS_Pct = if (is.finite(dns_rmse) && dns_rmse > 0) {
+      100 * (dns_rmse - RMSE) / dns_rmse
+    } else NA_real_
+  )
+
+readr::write_csv(relative_improvement, file.path(OUTPUT_DIR, "14_Relative_RMSE_Improvements.csv"))
 
 
 ###############################################################
-# 14. COMPREHENSIVE MODEL RANKING SUMMARY
+# 12. COMPREHENSIVE MODEL RANKING SUMMARY
 ###############################################################
 
-ranking_summary <- current_yield %>%
+ranking_summary <- relative_improvement %>%
   dplyr::filter(is.finite(RMSE)) %>%
   dplyr::arrange(RMSE) %>%
   dplyr::mutate(
@@ -455,23 +490,24 @@ ranking_summary <- current_yield %>%
     Is_Top_Strategy = (!is.na(best_sampling_strategy) & SamplingStrategy == best_sampling_strategy)
   )
 
+print(ranking_summary)
 readr::write_csv(ranking_summary, file.path(OUTPUT_DIR, "14_Model_Ranking.csv"))
 
 
 ###############################################################
-# 15. EXPORT PUBLICATION PLOTS
+# 13. EXPORT PUBLICATION PLOTS
 ###############################################################
 
-# 1. Aggregate RMSE Plot
-valid_yield_plot <- current_yield %>% dplyr::filter(is.finite(RMSE))
+valid_yield_plot <- yield_strategy_summary %>% dplyr::filter(is.finite(RMSE))
 
 if (nrow(valid_yield_plot) > 0L) {
   p_rmse <- ggplot2::ggplot(
     valid_yield_plot,
-    ggplot2::aes(x = reorder(SamplingStrategy, RMSE), y = RMSE, fill = SamplingStrategy)
+    ggplot2::aes(x = stats::reorder(SamplingStrategy, RMSE), y = RMSE, fill = SamplingStrategy)
   ) +
     ggplot2::geom_col(show.legend = FALSE, width = 0.6) +
     ggplot2::geom_text(ggplot2::aes(label = sprintf("%.4f", RMSE)), vjust = -0.4, size = 3.5) +
+    ggplot2::ylim(0, max(valid_yield_plot$RMSE, na.rm = TRUE) * 1.12) +
     ggplot2::labs(
       title = "Out-of-Sample Yield Curve Forecast RMSE by Strategy",
       x = "Model / Sampling Strategy",
@@ -482,14 +518,13 @@ if (nrow(valid_yield_plot) > 0L) {
       plot.title = ggplot2::element_text(hjust = 0.5, face = "bold", size = 12),
       axis.text = ggplot2::element_text(size = 10)
     )
-
+  
   ggplot2::ggsave(
     filename = file.path(OUTPUT_DIR, "14_RMSE_by_Sampling_Strategy.png"),
     plot = p_rmse, width = 7, height = 5, dpi = 300
   )
 }
 
-# 2. Maturity-Specific Line Plot
 if (!is.null(maturity_rmse_long) && nrow(maturity_rmse_long) > 0L) {
   p_maturity <- ggplot2::ggplot(
     maturity_rmse_long,
@@ -517,14 +552,16 @@ if (!is.null(maturity_rmse_long) && nrow(maturity_rmse_long) > 0L) {
 
 
 ###############################################################
-# 16. SAVE EXPERIMENTAL RESULTS OBJECT
+# 14. SAVE EXPERIMENTAL RESULTS OBJECT
 ###############################################################
 
 save(
+  sample_audit,
+  numeric_audit_log,
   results_yield,
   results_factor,
   results_vol,
-  current_yield,
+  yield_strategy_summary,
   maturity_rmse_long,
   maturity_best,
   maturity_pivot_wide,
@@ -543,7 +580,7 @@ save(
 
 
 ###############################################################
-# 17. FINAL MESSAGE
+# 15. FINAL MESSAGE
 ###############################################################
 
 cat("\n============================================================\n")

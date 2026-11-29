@@ -1,12 +1,5 @@
 # An Affine Transformer--CNN--BiLSTM Framework with Adaptive Experience Replay for Yield-Curve Forecasting and Financial Decision Making
 
-**Jong-Min Kim**`<sup>`{=html}1,2`</sup>`{=html}
-
-`<sup>`{=html}1`</sup>`{=html} Division of Science and Mathematics,
-University of Minnesota Morris, Morris, Minnesota, USA\
-`<sup>`{=html}2`</sup>`{=html} EGADE Business School, Tecnológico de
-Monterrey, Ave. Rufino Tamayo, Monterrey 66269, Mexico
-
 ## Abstract
 
 Forecasting the U.S. Treasury yield curve and translating predictive

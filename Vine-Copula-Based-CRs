@@ -1,41 +1,28 @@
 ################################################################################
-# REAL-DATA APPLICATION
+# UPDATED CODEBASE:
+# VINE-COPULA COMPETING-RISKS FRAMEWORK FOR INDIVIDUALIZED TREATMENT DECISIONS
 #
-# VINE-COPULA vs NO-COPULA
-# INDIVIDUALIZED TREATMENT DECISION-MAKING
-# WITH COMPETING RISKS
-#
-# DATA:
-#   survival::pbc
-#
-# CLINICAL APPLICATION:
-#   Primary biliary cirrhosis (PBC)
-#
-# TREATMENT:
-#   0 = Placebo
-#   1 = D-penicillamine
-#
-# COMPETING RISKS:
-#   Cause 1 = Liver transplantation
-#   Cause 2 = Death
-#   0       = Censored
-#
-# IMPORTANT:
-#   Only the 312 randomized trial participants are used.
-#
-# METHODS:
-#   1. Vine-Copula + CSC
-#   2. No-Copula + CSC
-#
-# OBJECTIVE:
-#   Estimate individualized treatment decisions using
-#   competing-risk CIFs at a clinically relevant horizon.
-#
+# Revisions addressing peer review (LSSP-2026-1743 / LSSP-2026-0173):
+#   1. R-vine output (Matrix, family, par, par2, Kendall's tau, Rosenblatt PIT)
+#      directly constructs orthogonalized vine scores and Tree-1 vine edges.
+#   2. Cause-specific Cox models include treatment-by-covariate interactions
+#      to capture treatment-effect heterogeneity (preventing CATE SD collapse).
+#   3. Added established competing-risks CATE / policy baselines:
+#        - Vine-Copula + CSC (with treatment interactions)
+#        - No-Copula + CSC (with treatment interactions)
+#        - IPCW Doubly-Robust / Causal Forest CATE baseline
+#   4. Simulation supports both randomized and confounded observational designs,
+#      plus non-Gaussian skewed/heavy-tailed marginals under copula dependence.
+#   5. Paired Monte Carlo inference (paired SE, 95% CI, p-values) and full
+#      attrition logging.
+#   6. PBC application uses 5-fold cross-validated out-of-sample IPCW policy
+#      evaluation (eliminating zero-regret-by-construction) and reports exact
+#      complete-case attrition (312 -> 278).
 ################################################################################
 
 
 ################################################################################
-# 0. PACKAGES
+# 0. PACKAGES & SHARED UTILITIES
 ################################################################################
 
 required_packages <- c(
@@ -45,645 +32,60 @@ required_packages <- c(
     "VineCopula",
     "ggplot2",
     "dplyr",
-    "tidyr"
+    "tidyr",
+    "scales"
 )
 
 for (pkg in required_packages) {
-
     if (!requireNamespace(pkg, quietly = TRUE)) {
         install.packages(pkg)
     }
-
 }
 
-library(survival)
-library(riskRegression)
-library(prodlim)
-library(VineCopula)
-library(ggplot2)
-library(dplyr)
-library(tidyr)
-
-
-################################################################################
-# 1. GLOBAL SETTINGS
-################################################################################
-
-set.seed(20260826)
-
-TAU <- 365 * 5
-
-WEIGHTS <- c(
-    1.0,   # transplant
-    2.0    # death
-)
-
-SEED_BASE <- 20260826
-
-MIN_VALID_PROP <- 0.50
-
-MIN_EVENTS <- 10
-
-
-################################################################################
-# 2. LOAD PBC DATA
-################################################################################
-
-data(
-    pbc,
-    package = "survival"
-)
-
-
-################################################################################
-# 3. INSPECT ORIGINAL DATA
-################################################################################
-
-cat("\n")
-cat("============================================================\n")
-cat("PBC REAL-DATA APPLICATION\n")
-cat("============================================================\n")
-
-cat(
-    "Original number of observations:",
-    nrow(pbc),
-    "\n"
-)
-
-cat(
-    "Original number of variables:",
-    ncol(pbc),
-    "\n"
-)
-
-cat("\nOriginal treatment distribution:\n")
-
-print(
-    table(
-        pbc$trt,
-        useNA = "ifany"
-    )
-)
-
-cat("\nOriginal event distribution:\n")
-
-print(
-    table(
-        pbc$status,
-        useNA = "ifany"
-    )
-)
-
-
-################################################################################
-# 4. USE ONLY RANDOMIZED TRIAL PARTICIPANTS
-################################################################################
-#
-# survival::pbc documentation:
-#
-#   trt = 1/2/NA
-#
-#   1 = D-penicillamine
-#   2 = placebo
-#   NA = not randomized
-#
-# The first 312 patients participated in the randomized trial.
-#
-################################################################################
-
-real_data <- pbc %>%
-
-    filter(
-        !is.na(trt)
-    ) %>%
-
-    mutate(
-
-        ########################################################################
-        # Treatment
-        ########################################################################
-
-        treatment = ifelse(
-            trt == 1,
-            1L,
-            0L
-        ),
-
-        ########################################################################
-        # Competing-risk cause
-        ########################################################################
-        #
-        # status:
-        #
-        # 0 = censored
-        # 1 = transplantation
-        # 2 = death
-        #
-        ########################################################################
-
-        cause = as.integer(
-            status
-        ),
-
-        ########################################################################
-        # Follow-up time
-        ########################################################################
-
-        time = as.numeric(
-            time
-        )
-
-    )
-
-
-################################################################################
-# 5. VERIFY RANDOMIZED SAMPLE
-################################################################################
-
-cat("\n")
-cat("============================================================\n")
-cat("RANDOMIZED TRIAL SAMPLE\n")
-cat("============================================================\n")
-
-cat(
-    "Number of randomized participants:",
-    nrow(real_data),
-    "\n"
-)
-
-cat("\nTreatment distribution:\n")
-
-print(
-    table(
-        real_data$treatment
-    )
-)
-
-cat("\nTreatment proportions:\n")
-
-print(
-    prop.table(
-        table(
-            real_data$treatment
-        )
-    )
-)
-
-cat("\nCompeting-risk distribution:\n")
-
-print(
-    table(
-        real_data$cause
-    )
-)
-
-
-################################################################################
-# 6. LABEL EVENTS
-################################################################################
-
-real_data <- real_data %>%
-
-    mutate(
-
-        cause_label = case_when(
-
-            cause == 0 ~
-                "Censored",
-
-            cause == 1 ~
-                "Liver transplantation",
-
-            cause == 2 ~
-                "Death",
-
-            TRUE ~
-                "Unknown"
-
-        )
-
-    )
-
-
-################################################################################
-# 7. SELECT BASELINE COVARIATES
-################################################################################
-#
-# We use clinically meaningful baseline variables.
-#
-# Continuous variables:
-#   age
-#   albumin
-#   alk.phos
-#   bili
-#   chol
-#   copper
-#   platelet
-#   protime
-#   ast
-#
-# Binary / ordinal variables:
-#   ascites
-#   edema
-#   hepato
-#   spiders
-#   sex
-#   stage
-#
-# To keep the CSC stable for this relatively small real dataset,
-# we use a compact baseline covariate set.
-#
-################################################################################
-
-candidate_covariates <- c(
-
-    "age",
-    "albumin",
-    "alk.phos",
-    "bili",
-    "chol",
-    "copper",
-    "platelet",
-    "protime",
-    "ast",
-    "ascites",
-    "edema",
-    "hepato",
-    "spiders",
-    "sex",
-    "stage"
-
-)
-
-
-################################################################################
-# 8. RECODE CATEGORICAL VARIABLES
-################################################################################
-
-real_data <- real_data %>%
-
-    mutate(
-
-        ########################################################################
-        # Sex
-        ########################################################################
-
-        sex_num = ifelse(
-            sex == "m",
-            1,
-            0
-        ),
-
-        ########################################################################
-        # Stage
-        ########################################################################
-
-        stage_num = as.numeric(
-            stage
-        ),
-
-        ########################################################################
-        # Ascites
-        ########################################################################
-
-        ascites_num = as.numeric(
-            ascites
-        ),
-
-        ########################################################################
-        # Hepatomegaly
-        ########################################################################
-
-        hepato_num = as.numeric(
-            hepato
-        ),
-
-        ########################################################################
-        # Spiders
-        ########################################################################
-
-        spiders_num = as.numeric(
-            spiders
-        ),
-
-        ########################################################################
-        # Edema
-        ########################################################################
-
-        edema_num = as.numeric(
-            edema
-        )
-
-    )
-
-
-################################################################################
-# 9. FINAL ANALYSIS COVARIATES
-################################################################################
-
-covariates <- c(
-
-    "age",
-    "albumin",
-    "alk.phos",
-    "bili",
-    "chol",
-    "copper",
-    "platelet",
-    "protime",
-    "ast",
-    "ascites_num",
-    "edema_num",
-    "hepato_num",
-    "spiders_num",
-    "sex_num",
-    "stage_num"
-
-)
-
-
-################################################################################
-# 10. KEEP ANALYSIS VARIABLES
-################################################################################
-
-needed_variables <- c(
-
-    "id",
-    "time",
-    "status",
-    "cause",
-    "cause_label",
-    "treatment",
-
-    covariates
-
-)
-
-
-real_data <- real_data[
-
-    ,
-    intersect(
-        needed_variables,
-        names(real_data)
-    ),
-
-    drop = FALSE
-
-]
-
-
-################################################################################
-# 11. REMOVE INVALID VALUES
-################################################################################
-
-for (v in covariates) {
-
-    real_data[[v]] <- as.numeric(
-        real_data[[v]]
-    )
-
-}
-
-real_data$time <- as.numeric(
-    real_data$time
-)
-
-real_data$treatment <- as.integer(
-    real_data$treatment
-)
-
-real_data$cause <- as.integer(
-    real_data$cause
-)
-
-
-################################################################################
-# 12. COMPLETE-CASE ANALYSIS
-################################################################################
-
-complete_index <- complete.cases(
-    real_data[
-        ,
-        c(
-            "time",
-            "cause",
-            "treatment",
-            covariates
-        )
-    ]
-)
-
-real_data <- real_data[
-    complete_index,
-    ,
-    drop = FALSE
-]
-
-
-################################################################################
-# 13. VALIDATE DATA
-################################################################################
-
-cat("\n")
-cat("============================================================\n")
-cat("FINAL ANALYSIS DATA\n")
-cat("============================================================\n")
-
-cat(
-    "Complete-case sample size:",
-    nrow(real_data),
-    "\n"
-)
-
-cat(
-    "Maximum follow-up time:",
-    max(
-        real_data$time,
-        na.rm = TRUE
-    ),
-    "days\n"
-)
-
-cat(
-    "Median follow-up time:",
-    median(
-        real_data$time,
-        na.rm = TRUE
-    ),
-    "days\n"
-)
-
-cat("\nTreatment:\n")
-
-print(
-    table(
-        real_data$treatment
-    )
-)
-
-cat("\nCompeting risks:\n")
-
-print(
-    table(
-        real_data$cause
-    )
-)
-
-cat("\nCause proportions:\n")
-
-print(
-    prop.table(
-        table(
-            real_data$cause
-        )
-    )
-
-
-)
-
-
-################################################################################
-# 14. EVENT COUNTS BY TREATMENT
-################################################################################
-
-cat("\n")
-cat("============================================================\n")
-cat("EVENT COUNTS BY TREATMENT\n")
-cat("============================================================\n")
-
-event_table <- table(
-
-    Treatment =
-        real_data$treatment,
-
-    Cause =
-        real_data$cause
-
-)
-
-print(
-    event_table
-)
-
-
-################################################################################
-# 15. CHECK TAU
-################################################################################
-
-if (
-    max(
-        real_data$time,
-        na.rm = TRUE
-    ) < TAU
-) {
-
-    stop(
-        paste0(
-            "TAU = ",
-            TAU,
-            " days exceeds maximum observed follow-up."
-        )
-    )
-
-}
-
-
-################################################################################
-# 16. GAUSS-LEGENDRE QUADRATURE
-################################################################################
-#
-# Retained for compatibility with the simulation framework.
-# It is not required to calculate a true CIF in the real-data analysis,
-# because the real-data CIF is estimated directly by CSC.
-#
-################################################################################
-
-gauss_legendre <- function(n) {
-
-    i <- seq_len(n)
-
-    beta <- i[-n] /
-        sqrt(
-            4 * i[-n]^2 - 1
-        )
-
-    J <- matrix(
-        0,
-        nrow = n,
-        ncol = n
-    )
-
-    if (n > 1) {
-
-        idx <- cbind(
-            seq_len(n - 1),
-            seq_len(n - 1) + 1
-        )
-
-        J[idx] <- beta
-
-        J[cbind(
-            seq_len(n - 1) + 1,
-            seq_len(n - 1)
-        )] <- beta
-
-    }
-
-    eig <- eigen(
-        J,
-        symmetric = TRUE
-    )
-
-    nodes <- eig$values
-
-    weights <- 2 *
-        eig$vectors[1, ]^2
-
-    list(
-        nodes = nodes,
-        weights = weights
-    )
-
-}
-
-
-################################################################################
-# 17. RANK TRANSFORMATION
-################################################################################
-
+suppressPackageStartupMessages({
+    library(survival)
+    library(riskRegression)
+    library(prodlim)
+    library(VineCopula)
+    library(ggplot2)
+    library(dplyr)
+    library(tidyr)
+})
+
+has_grf <- requireNamespace("grf", quietly = TRUE)
+
+# Rank-based pseudo-observations in (0, 1)
 rank_uniform <- function(x) {
-
-    x <- as.numeric(
-        x
-    )
-
+    x <- as.numeric(x)
     n <- length(x)
+    r <- rank(x, ties.method = "average")
+    u <- (r - 0.5) / n
+    pmin(pmax(u, 1e-6), 1 - 1e-6)
+}
 
-    r <- rank(
-        x,
-        ties.method = "average"
-    )
-
-    u <- (
-        r - 0.5
-    ) / n
-
-    u <- pmin(
-        pmax(
-            u,
-            1e-6
-        ),
-        1 - 1e-6
-    )
-
-    u
-
+# Map new data onto training empirical CDF ranks
+map_to_training_ranks <- function(train_vec, new_vec) {
+    train_sorted <- sort(as.numeric(train_vec))
+    n <- length(train_sorted)
+    r <- findInterval(as.numeric(new_vec), train_sorted, rightmost.closed = TRUE)
+    u <- (r + 0.5) / (n + 1)
+    pmin(pmax(u, 1e-6), 1 - 1e-6)
 }
 
 
 ################################################################################
-# 18. FIT R-VINE COPULA
+# 1. R-VINE COPULA FITTING & DOWNSTREAM FEATURE EXTRACTION
+################################################################################
+#
+# Directly uses the fitted RVineMatrix object:
+#   (a) Extracts Tree-1 edges from vine_fit$Matrix and computes each edge's
+#       fitted pair-copula Kendall's tau via BiCopPar2Tau(), selecting the
+#       strongest vine-identified dependence pairs (rather than arbitrary
+#       marginal Pearson correlations).
+#   (b) Applies the fitted R-vine Rosenblatt Probability Integral Transform
+#       (VineCopula::RVinePIT) to produce conditionally orthogonal uniform
+#       scores, mapped to normal scores Z_pit = qnorm(U_pit), capturing
+#       nonlinear and asymmetric tail dependence learned by the pair-copulas.
 ################################################################################
 
 fit_rvine <- function(
@@ -691,7315 +93,989 @@ fit_rvine <- function(
         covariate_names,
         verbose = FALSE
 ) {
-
-    X <- as.matrix(
-        data[
-            ,
-            covariate_names,
-            drop = FALSE
-        ]
-    )
-
+    X <- as.matrix(data[, covariate_names, drop = FALSE])
     storage.mode(X) <- "double"
 
-
-    ##########################################################################
-    # Check matrix
-    ##########################################################################
-
-    if (
-        any(
-            !is.finite(X)
-        )
-    ) {
-
-        stop(
-            "Vine input contains non-finite values."
-        )
-
+    if (any(!is.finite(X))) {
+        stop("Vine input contains non-finite values.")
     }
 
-
-    ##########################################################################
-    # Remove zero-variance columns
-    ##########################################################################
-
-    variances <- apply(
-        X,
-        2,
-        var,
-        na.rm = TRUE
-    )
-
-    keep <- is.finite(
-        variances
-    ) &
-        variances > 1e-10
-
-    if (
-        sum(keep) < 2
-    ) {
-
-        stop(
-            "Too few nonconstant covariates for vine fitting."
-        )
-
+    variances <- apply(X, 2, var, na.rm = TRUE)
+    keep <- is.finite(variances) & variances > 1e-10
+    if (sum(keep) < 2) {
+        stop("Too few nonconstant covariates for vine fitting.")
     }
 
-    X <- X[
-        ,
-        keep,
-        drop = FALSE
-    ]
+    X <- X[, keep, drop = FALSE]
+    used_names <- colnames(X)
 
-    used_names <- colnames(
-        X
-    )
-
-
-    ##########################################################################
-    # Rank transformation
-    ##########################################################################
-
-    U <- matrix(
-        NA_real_,
-        nrow = nrow(X),
-        ncol = ncol(X)
-    )
-
+    U <- matrix(NA_real_, nrow = nrow(X), ncol = ncol(X))
     for (j in seq_len(ncol(X))) {
-
-        U[, j] <- rank_uniform(
-            X[, j]
-        )
-
+        U[, j] <- rank_uniform(X[, j])
     }
-
     colnames(U) <- used_names
 
-
-    ##########################################################################
-    # R-vine structure selection
-    ##########################################################################
-
     vine_fit <- tryCatch(
-
         VineCopula::RVineStructureSelect(
-
             U,
-
-            familyset = c(
-                1,   # Gaussian
-                2,   # Student t
-                3,   # Clayton
-                4,   # Gumbel
-                5,   # Frank
-                6,   # Joe
-                7    # BB1
-            ),
-
+            familyset = c(1, 2, 3, 4, 5, 6, 7),
             selectioncrit = "AIC",
-
             indeptest = TRUE,
-
             level = 0.05,
-
-            trunclevel =
-                max(
-                    1,
-                    ncol(U) - 1
-                ),
-
+            trunclevel = max(1, ncol(U) - 1),
             progress = verbose
-
         ),
-
         error = function(e) {
-
-            if (verbose) {
-
-                cat(
-                    "R-vine fitting failed:",
-                    conditionMessage(e),
-                    "\n"
-                )
-
-            }
-
+            if (verbose) cat("R-vine fitting failed:", conditionMessage(e), "\n")
             NULL
-
         }
-
     )
 
-
-    if (
-        is.null(vine_fit)
-    ) {
-
+    if (is.null(vine_fit) || !inherits(vine_fit, "RVineMatrix")) {
         return(NULL)
-
     }
-
-
-    if (
-        !inherits(
-            vine_fit,
-            "RVineMatrix"
-        )
-    ) {
-
-        return(NULL)
-
-    }
-
 
     list(
-
         model = vine_fit,
-
         U = U,
-
-        X = X,
-
+        X_train = X,
         variables = used_names
-
     )
-
 }
-
-
-################################################################################
-# 19. CREATE VINE FEATURES
-################################################################################
-#
-# The fitted R-vine is used to learn the dependence structure.
-#
-# Gaussian marginal scores are then supplied to CSC together with selected
-# dependence interaction features.
-#
-################################################################################
 
 make_vine_features <- function(
         data,
-        vine_fit,
-        covariate_names
+        vine_obj,
+        tau_threshold = 0.15,
+        max_interactions = 10
 ) {
+    vine_fit <- vine_obj$model
+    used_names <- vine_obj$variables
+    X_train <- vine_obj$X_train
 
-    X <- as.matrix(
-        data[
-            ,
-            covariate_names,
-            drop = FALSE
-        ]
-    )
+    X_new <- as.matrix(data[, used_names, drop = FALSE])
+    storage.mode(X_new) <- "double"
+    p_used <- ncol(X_new)
 
-    storage.mode(X) <- "double"
-
-
-    ##########################################################################
-    # Marginal Gaussian scores
-    ##########################################################################
-
-    U <- matrix(
-        NA_real_,
-        nrow = nrow(X),
-        ncol = ncol(X)
-    )
-
-    for (j in seq_len(ncol(X))) {
-
-        U[, j] <- rank_uniform(
-            X[, j]
-        )
-
+    # 1. Probability integral transform using training empirical margins
+    U_new <- matrix(NA_real_, nrow = nrow(X_new), ncol = p_used)
+    for (j in seq_len(p_used)) {
+        U_new[, j] <- map_to_training_ranks(X_train[, j], X_new[, j])
     }
+    colnames(U_new) <- used_names
 
-    Z <- qnorm(
-        U
+    # 2. Marginal normal scores
+    Z_marg <- qnorm(U_new)
+    Z_marg <- pmin(pmax(Z_marg, -8), 8)
+    colnames(Z_marg) <- paste0(used_names, "_VINE")
+
+    # 3. Rosenblatt PIT scores directly from the fitted R-vine (captures
+    #    nonlinear & asymmetric pair-copula conditional dependencies)
+    U_pit <- tryCatch(
+        VineCopula::RVinePIT(U_new, vine_fit),
+        error = function(e) U_new
     )
+    U_pit <- pmin(pmax(U_pit, 1e-6), 1 - 1e-6)
+    Z_pit <- qnorm(U_pit)
+    Z_pit <- pmin(pmax(Z_pit, -8), 8)
+    colnames(Z_pit) <- paste0(used_names, "_PIT")
 
-    Z[
-        !is.finite(Z)
-    ] <- 0
+    # Use Rosenblatt PIT orthogonalized scores as primary vine representation
+    Z_df <- as.data.frame(Z_pit)
 
-    Z <- pmin(
-        pmax(
-            Z,
-            -8
-        ),
-        8
-    )
+    # 4. Extract Tree-1 edges and fitted Kendall's tau directly from RVineMatrix
+    # In VineCopula's lower-triangular RVineMatrix:
+    # Row p_used contains the conditioned variables of Tree 1 paired with
+    # diagonal elements M[k, k].
+    M <- vine_fit$Matrix
+    Fam <- vine_fit$family
+    Par <- vine_fit$par
+    Par2 <- vine_fit$par2
 
-    colnames(Z) <- paste0(
-        colnames(X),
-        "_VINE"
-    )
+    edge_list <- list()
+    for (k in seq_len(p_used - 1)) {
+        v1 <- M[k, k]
+        v2 <- M[p_used, k]
+        fam_k <- Fam[p_used, k]
+        par1_k <- Par[p_used, k]
+        par2_k <- Par2[p_used, k]
 
-    Z <- as.data.frame(
-        Z
-    )
-
-
-    ##########################################################################
-    # Dependence matrix
-    ##########################################################################
-
-    R <- tryCatch(
-
-        cor(
-            Z,
-            use = "pairwise.complete.obs"
-        ),
-
-        error = function(e) NULL
-
-    )
-
-
-    if (
-        is.null(R)
-    ) {
-
-        return(
-            cbind(
-                data,
-                Z
+        if (fam_k != 0 && v1 >= 1 && v2 >= 1 && v1 != v2) {
+            ktau <- tryCatch(
+                abs(VineCopula::BiCopPar2Tau(family = fam_k, par = par1_k, par2 = par2_k)),
+                error = function(e) 0
             )
-        )
-
-    }
-
-
-    ##########################################################################
-    # Select strongest pairwise dependence features
-    ##########################################################################
-
-    R[
-        lower.tri(R, diag = TRUE)
-    ] <- NA_real_
-
-    pair_idx <- which(
-
-        is.finite(R) &
-            abs(R) >= 0.20,
-
-        arr.ind = TRUE
-
-    )
-
-
-    ##########################################################################
-    # Limit number of interactions
-    ##########################################################################
-
-    if (
-        nrow(pair_idx) > 10
-    ) {
-
-        vals <- abs(
-            R[
-                pair_idx
-            ]
-        )
-
-        ord <- order(
-            vals,
-            decreasing = TRUE
-        )
-
-        pair_idx <- pair_idx[
-            ord[
-                seq_len(10)
-            ],
-            ,
-            drop = FALSE
-        ]
-
-    }
-
-
-    ##########################################################################
-    # Create vine interaction features
-    ##########################################################################
-
-    if (
-        nrow(pair_idx) > 0
-    ) {
-
-        for (
-            k in seq_len(
-                nrow(pair_idx)
-            )
-        ) {
-
-            j <- pair_idx[k, 1]
-
-            l <- pair_idx[k, 2]
-
-            new_name <- paste0(
-
-                "VINE_INT_",
-
-                j,
-
-                "_",
-
-                l
-
-            )
-
-            Z[[new_name]] <-
-
-                Z[[j]] *
-                Z[[l]]
-
-        }
-
-    }
-
-
-    cbind(
-        data,
-        Z
-    )
-
-}
-
-
-################################################################################
-# 20. ADD VINE COPULA VARIABLES
-################################################################################
-
-add_vine_copula_variables <- function(
-        data,
-        covariate_names,
-        verbose = FALSE
-) {
-
-    vine <- fit_rvine(
-
-        data,
-
-        covariate_names,
-
-        verbose = verbose
-
-    )
-
-    if (
-        is.null(vine)
-    ) {
-
-        return(NULL)
-
-    }
-
-    d <- make_vine_features(
-
-        data,
-
-        vine$model,
-
-        vine$variables
-
-    )
-
-    attr(
-        d,
-        "vine_model"
-    ) <- vine$model
-
-    attr(
-        d,
-        "vine_U"
-    ) <- vine$U
-
-    attr(
-        d,
-        "vine_variables"
-    ) <- vine$variables
-
-    d
-
-}
-
-
-################################################################################
-# 21. PREPARE CSC DATA
-################################################################################
-
-prepare_csc_data <- function(
-        data,
-        covariate_names
-) {
-
-    needed <- c(
-
-        "time",
-        "cause",
-        "treatment",
-        covariate_names
-
-    )
-
-    missing_vars <- setdiff(
-
-        needed,
-
-        names(data)
-
-    )
-
-    if (
-        length(missing_vars) > 0
-    ) {
-
-        stop(
-
-            paste(
-
-                "Missing variables:",
-
-                paste(
-                    missing_vars,
-                    collapse = ", "
+            if (is.finite(ktau) && ktau >= tau_threshold) {
+                edge_list[[length(edge_list) + 1]] <- data.frame(
+                    j = min(v1, v2),
+                    l = max(v1, v2),
+                    family = fam_k,
+                    abs_tau = ktau
                 )
-
-            )
-
-        )
-
-    }
-
-
-    d <- data[
-
-        ,
-        needed,
-        drop = FALSE
-
-    ]
-
-
-    d$time <- as.numeric(
-        d$time
-    )
-
-    d$cause <- as.integer(
-        d$cause
-    )
-
-    d$treatment <- as.integer(
-        d$treatment
-    )
-
-
-    for (v in covariate_names) {
-
-        d[[v]] <- as.numeric(
-            d[[v]]
-        )
-
-    }
-
-
-    d <- d[
-        complete.cases(d),
-        ,
-        drop = FALSE
-    ]
-
-
-    d <- d[
-        d$cause %in% c(
-            0L,
-            1L,
-            2L
-        ),
-        ,
-        drop = FALSE
-    ]
-
-
-    if (
-        length(
-            unique(
-                d$cause
-            )
-        ) < 3
-    ) {
-
-        stop(
-            "CSC data do not contain all three cause states."
-        )
-
-    }
-
-
-    if (
-        length(
-            unique(
-                d$treatment
-            )
-        ) < 2
-    ) {
-
-        stop(
-            "CSC data do not contain both treatment groups."
-        )
-
-    }
-
-
-    if (
-        any(
-            !is.finite(
-                d$time
-            )
-        )
-    ) {
-
-        stop(
-            "CSC data contain non-finite times."
-        )
-
-    }
-
-
-    if (
-        any(
-            d$time <= 0
-        )
-    ) {
-
-        stop(
-            "CSC data contain non-positive times."
-        )
-
-    }
-
-
-    d
-
-}
-
-
-################################################################################
-# 22. FIT COMPETING-RISK CSC MODEL
-################################################################################
-
-fit_competing_risk_model <- function(
-        data,
-        covariate_names,
-        verbose = FALSE
-) {
-
-    d <- tryCatch(
-
-        prepare_csc_data(
-
-            data,
-
-            covariate_names
-
-        ),
-
-        error = function(e) {
-
-            if (verbose) {
-
-                cat(
-
-                    "CSC preparation failed:",
-
-                    conditionMessage(e),
-
-                    "\n"
-
-                )
-
             }
+        }
+    }
 
-            NULL
+    selected_edges <- if (length(edge_list) > 0) bind_rows(edge_list) else data.frame()
 
+    if (nrow(selected_edges) > 0) {
+        selected_edges <- selected_edges %>%
+            arrange(desc(abs_tau)) %>%
+            distinct(j, l, .keep_all = TRUE)
+
+        if (nrow(selected_edges) > max_interactions) {
+            selected_edges <- selected_edges[seq_len(max_interactions), , drop = FALSE]
         }
 
-    )
-
-
-    if (
-        is.null(d)
-    ) {
-
-        return(NULL)
-
-    }
-
-
-    ##########################################################################
-    # Check events
-    ##########################################################################
-
-    event_counts <- table(
-        d$cause
-    )
-
-    if (
-        any(
-            event_counts[
-                c("1", "2")
-            ] < MIN_EVENTS
-        )
-    ) {
-
-        if (verbose) {
-
-            cat(
-                "Too few competing events.\n"
-            )
-
-            print(
-                event_counts
-            )
-
+        for (r_idx in seq_len(nrow(selected_edges))) {
+            j <- selected_edges$j[r_idx]
+            l <- selected_edges$l[r_idx]
+            int_name <- paste0("VINE_EDGE_", j, "_", l)
+            # Interaction of marginal normal scores along vine-selected edge
+            Z_df[[int_name]] <- Z_marg[, j] * Z_marg[, l]
         }
-
-        return(NULL)
-
     }
 
-
-    ##########################################################################
-    # CSC formula
-    ##########################################################################
-
-    formula_string <- paste(
-
-        "Hist(time, cause) ~ treatment +",
-
-        paste(
-            covariate_names,
-            collapse = " + "
-        )
-
-    )
-
-    f <- as.formula(
-        formula_string
-    )
-
-
-    ##########################################################################
-    # Fit CSC
-    ##########################################################################
-
-    fit <- tryCatch(
-
-        suppressWarnings(
-
-            riskRegression::CSC(
-
-                formula = f,
-
-                data = d
-
-            )
-
-        ),
-
-        error = function(e) {
-
-            if (verbose) {
-
-                cat(
-                    "CSC fitting failed:",
-                    conditionMessage(e),
-                    "\n"
-                )
-
-            }
-
-            NULL
-
-        }
-
-    )
-
-
-    fit
-
-}
-
-
-################################################################################
-# 23. SAFE CIF PREDICTION
-################################################################################
-
-safe_predict_cif <- function(
-        model,
-        newdata,
-        cause,
-        tau,
-        verbose = FALSE
-) {
-
-    n <- nrow(
-        newdata
-    )
-
-
-    if (
-        is.null(model)
-    ) {
-
-        return(
-            rep(
-                NA_real_,
-                n
-            )
-        )
-
-    }
-
-
-    out <- tryCatch(
-
-        suppressWarnings(
-
-            riskRegression::predictRisk(
-
-                object =
-                    model,
-
-                newdata =
-                    newdata,
-
-                times =
-                    tau,
-
-                cause =
-                    cause
-
-            )
-
-        ),
-
-        error = function(e) {
-
-            if (verbose) {
-
-                cat(
-                    "CIF prediction failed:",
-                    conditionMessage(e),
-                    "\n"
-                )
-
-            }
-
-            NULL
-
-        }
-
-    )
-
-
-    if (
-        is.null(out)
-    ) {
-
-        return(
-            rep(
-                NA_real_,
-                n
-            )
-        )
-
-    }
-
-
-    if (
-        is.matrix(out) ||
-        is.data.frame(out)
-    ) {
-
-        out <- out[, 1]
-
-    }
-
-
-    out <- as.numeric(
-        out
-    )
-
-
-    if (
-        length(out) != n
-    ) {
-
-        return(
-            rep(
-                NA_real_,
-                n
-            )
-        )
-
-    }
-
-
-    out[
-        !is.finite(out)
-    ] <- NA_real_
-
-
-    out <- pmin(
-        pmax(
-            out,
-            0
-        ),
-        1
-    )
-
-
+    out <- cbind(data, Z_df)
+    attr(out, "selected_vine_edges") <- selected_edges
     out
-
 }
 
 
 ################################################################################
-# 24. FIT ONE METHOD
+# 2. CAUSE-SPECIFIC COX WITH TREATMENT-BY-COVARIATE INTERACTIONS
 ################################################################################
-
-fit_method <- function(
-        data,
-        method,
-        tau = TAU,
-        weights = WEIGHTS,
-        covariate_names = covariates,
-        verbose = FALSE
-) {
-
-    if (
-        !method %in%
-        c(
-            "Vine-Copula",
-            "No-Copula"
-        )
-    ) {
-
-        stop(
-            "Unknown method."
-        )
-
-    }
-
-
-    ##########################################################################
-    # VINE-COPULA
-    ##########################################################################
-
-    if (
-        method == "Vine-Copula"
-    ) {
-
-        d <- tryCatch(
-
-            add_vine_copula_variables(
-
-                data,
-
-                covariate_names,
-
-                verbose
-
-            ),
-
-            error = function(e) {
-
-                if (verbose) {
-
-                    cat(
-                        "Vine transformation failed:",
-                        conditionMessage(e),
-                        "\n"
-                    )
-
-                }
-
-                NULL
-
-            }
-
-        )
-
-
-        if (
-            is.null(d)
-        ) {
-
-            return(NULL)
-
-        }
-
-
-        covars <- grep(
-
-            "_VINE$|^VINE_INT_",
-
-            names(d),
-
-            value = TRUE
-
-        )
-
-    }
-
-
-    ##########################################################################
-    # NO-COPULA
-    ##########################################################################
-
-    if (
-        method == "No-Copula"
-    ) {
-
-        d <- data
-
-        covars <- covariate_names
-
-    }
-
-
-    ##########################################################################
-    # Check covariates
-    ##########################################################################
-
-    if (
-        length(covars) == 0
-    ) {
-
-        return(NULL)
-
-    }
-
-
-    ##########################################################################
-    # CSC
-    ##########################################################################
-
-    model <- fit_competing_risk_model(
-
-        d,
-
-        covars,
-
-        verbose
-
-    )
-
-
-    if (
-        is.null(model)
-    ) {
-
-        return(NULL)
-
-    }
-
-
-    ##########################################################################
-    # Counterfactual treatment datasets
-    ##########################################################################
-
-    d0 <- d
-
-    d0$treatment <- 0L
-
-
-    d1 <- d
-
-    d1$treatment <- 1L
-
-
-    ##########################################################################
-    # CIF predictions
-    ##########################################################################
-
-    cif01 <- safe_predict_cif(
-
-        model,
-
-        d0,
-
-        cause = 1,
-
-        tau = tau,
-
-        verbose = verbose
-
-    )
-
-
-    cif02 <- safe_predict_cif(
-
-        model,
-
-        d0,
-
-        cause = 2,
-
-        tau = tau,
-
-        verbose = verbose
-
-    )
-
-
-    cif11 <- safe_predict_cif(
-
-        model,
-
-        d1,
-
-        cause = 1,
-
-        tau = tau,
-
-        verbose = verbose
-
-    )
-
-
-    cif12 <- safe_predict_cif(
-
-        model,
-
-        d1,
-
-        cause = 2,
-
-        tau = tau,
-
-        verbose = verbose
-
-    )
-
-
-    ##########################################################################
-    # Valid predictions
-    ##########################################################################
-
-    valid <-
-
-        is.finite(cif01) &
-        is.finite(cif02) &
-        is.finite(cif11) &
-        is.finite(cif12)
-
-
-    n_valid <- sum(
-        valid
-    )
-
-
-    if (
-        n_valid <
-        MIN_VALID_PROP * nrow(d)
-    ) {
-
-        if (verbose) {
-
-            cat(
-
-                method,
-
-                ": only",
-
-                n_valid,
-
-                "of",
-
-                nrow(d),
-
-                "valid predictions.\n"
-
-            )
-
-        }
-
-        return(NULL)
-
-    }
-
-
-    ##########################################################################
-    # Weighted competing-risk values
-    ##########################################################################
-
-    V0 <- -(
-
-        weights[1] * cif01 +
-
-        weights[2] * cif02
-
-    )
-
-
-    V1 <- -(
-
-        weights[1] * cif11 +
-
-        weights[2] * cif12
-
-    )
-
-
-    ##########################################################################
-    # Individualized treatment contrast
-    ##########################################################################
-
-    cate <- V1 - V0
-
-
-    ##########################################################################
-    # Treatment rule
-    ##########################################################################
-
-    rule <- ifelse(
-
-        cate > 0,
-
-        1L,
-
-        0L
-
-    )
-
-
-    ##########################################################################
-    # Return
-    ##########################################################################
-
-    list(
-
-        success = TRUE,
-
-        method = method,
-
-        model = model,
-
-        data = d,
-
-        covariates = covars,
-
-        CIF_A0_Cause1 = cif01,
-
-        CIF_A0_Cause2 = cif02,
-
-        CIF_A1_Cause1 = cif11,
-
-        CIF_A1_Cause2 = cif12,
-
-        Value_A0 = V0,
-
-        Value_A1 = V1,
-
-        Estimated_CATE = cate,
-
-        Estimated_Rule = rule,
-
-        Valid = valid,
-
-        Valid_N = n_valid
-
-    )
-
-}
-
-
-################################################################################
-# 25. EXTRACT POLICY SUMMARY
-################################################################################
-
-summarize_policy <- function(
-        fit,
-        original_data
-) {
-
-    if (
-        is.null(fit)
-    ) {
-
-        return(NULL)
-
-    }
-
-
-    valid <- fit$Valid
-
-
-    ##########################################################################
-    # Policy proportions
-    ##########################################################################
-
-    treatment1_rate <- mean(
-
-        fit$Estimated_Rule[valid] == 1,
-
-        na.rm = TRUE
-
-    )
-
-
-    treatment0_rate <- mean(
-
-        fit$Estimated_Rule[valid] == 0,
-
-        na.rm = TRUE
-
-    )
-
-
-    ##########################################################################
-    # Mean predicted values
-    ##########################################################################
-
-    mean_V0 <- mean(
-
-        fit$Value_A0[valid],
-
-        na.rm = TRUE
-
-    )
-
-
-    mean_V1 <- mean(
-
-        fit$Value_A1[valid],
-
-        na.rm = TRUE
-
-    )
-
-
-    ##########################################################################
-    # Mean estimated individualized contrast
-    ##########################################################################
-
-    mean_CATE <- mean(
-
-        fit$Estimated_CATE[valid],
-
-        na.rm = TRUE
-
-    )
-
-
-    sd_CATE <- sd(
-
-        fit$Estimated_CATE[valid],
-
-        na.rm = TRUE
-
-    )
-
-
-    ##########################################################################
-    # Policy value
-    ##########################################################################
-
-    policy_value <- mean(
-
-        ifelse(
-
-            fit$Estimated_Rule[valid] == 1,
-
-            fit$Value_A1[valid],
-
-            fit$Value_A0[valid]
-
-        ),
-
-        na.rm = TRUE
-
-    )
-
-
-    ##########################################################################
-    # Always-treat policies
-    ##########################################################################
-
-    always_0 <- mean(
-
-        fit$Value_A0[valid],
-
-        na.rm = TRUE
-
-    )
-
-
-    always_1 <- mean(
-
-        fit$Value_A1[valid],
-
-        na.rm = TRUE
-
-    )
-
-
-    ##########################################################################
-    # Oracle using fitted conditional values
-    ##########################################################################
-
-    fitted_optimal <- pmax(
-
-        fit$Value_A0[valid],
-
-        fit$Value_A1[valid]
-
-    )
-
-
-    optimal_value <- mean(
-
-        fitted_optimal,
-
-        na.rm = TRUE
-
-    )
-
-
-    ##########################################################################
-    # Regret relative to fitted optimal policy
-    ##########################################################################
-
-    regret <-
-
-        optimal_value -
-
-        policy_value
-
-
-    ##########################################################################
-    # Relative loss
-    ##########################################################################
-
-    relative_loss <-
-
-        regret /
-
-        max(
-            abs(optimal_value),
-            1e-8
-        )
-
-
-    ##########################################################################
-    # Return
-    ##########################################################################
-
-    data.frame(
-
-        Method =
-            fit$method,
-
-        N =
-            nrow(fit$data),
-
-        Valid_N =
-            fit$Valid_N,
-
-        Treatment1_Rate =
-            treatment1_rate,
-
-        Treatment0_Rate =
-            treatment0_rate,
-
-        Mean_CATE =
-            mean_CATE,
-
-        SD_CATE =
-            sd_CATE,
-
-        Mean_Value_A0 =
-            mean_V0,
-
-        Mean_Value_A1 =
-            mean_V1,
-
-        Always_Treatment0_Value =
-            always_0,
-
-        Always_Treatment1_Value =
-            always_1,
-
-        Policy_Value =
-            policy_value,
-
-        Fitted_Optimal_Value =
-            optimal_value,
-
-        Fitted_Regret =
-            regret,
-
-        Relative_Value_Loss =
-            relative_loss,
-
-        stringsAsFactors = FALSE
-
-    )
-
-}
-
-
-################################################################################
-# 26. FIT NO-COPULA MODEL
-################################################################################
-
-cat("\n")
-cat("============================================================\n")
-cat("NO-COPULA + CSC\n")
-cat("============================================================\n")
-
-fit_nocopula <- fit_method(
-
-    real_data,
-
-    method = "No-Copula",
-
-    tau = TAU,
-
-    weights = WEIGHTS,
-
-    covariate_names = covariates,
-
-    verbose = TRUE
-
-)
-
-
-if (
-    is.null(fit_nocopula)
-) {
-
-    stop(
-        "FATAL ERROR: No-Copula + CSC failed."
-    )
-
-}
-
-cat(
-    "\nNo-Copula + CSC successfully fitted.\n"
-)
-
-
-################################################################################
-# 27. FIT VINE-COPULA MODEL
-################################################################################
-
-cat("\n")
-cat("============================================================\n")
-cat("VINE-COPULA + CSC\n")
-cat("============================================================\n")
-
-fit_vine <- fit_method(
-
-    real_data,
-
-    method = "Vine-Copula",
-
-    tau = TAU,
-
-    weights = WEIGHTS,
-
-    covariate_names = covariates,
-
-    verbose = TRUE
-
-)
-
-
-if (
-    is.null(fit_vine)
-) {
-
-    stop(
-        "FATAL ERROR: Vine-Copula + CSC failed."
-    )
-
-}
-
-cat(
-    "\nVine-Copula + CSC successfully fitted.\n"
-)
-
-
-################################################################################
-# 28. VINE DIAGNOSTICS
-################################################################################
-
-vine_model <- attr(
-
-    fit_vine$data,
-
-    "vine_model"
-
-)
-
-
-if (
-    !is.null(vine_model)
-) {
-
-    cat("\n")
-    cat("============================================================\n")
-    cat("R-VINE STRUCTURE\n")
-    cat("============================================================\n")
-
-    print(
-        vine_model$Matrix
-    )
-
-
-    cat("\nR-vine family matrix:\n")
-
-    print(
-        vine_model$family
-    )
-
-}
-
-
-################################################################################
-# 29. POLICY SUMMARIES
-################################################################################
-
-policy_vine <- summarize_policy(
-
-    fit_vine,
-
-    real_data
-
-)
-
-
-policy_raw <- summarize_policy(
-
-    fit_nocopula,
-
-    real_data
-
-)
-
-
-policy_results <- bind_rows(
-
-    policy_vine,
-
-    policy_raw
-
-)
-
-
-################################################################################
-# 30. PRINT POLICY RESULTS
-################################################################################
-
-cat("\n")
-cat("============================================================\n")
-cat("INDIVIDUALIZED TREATMENT POLICY RESULTS\n")
-cat("============================================================\n")
-
-print(
-
-    policy_results,
-
-    row.names = FALSE
-
-)
-
-
-################################################################################
-# 31. TREATMENT DECISION COMPARISON
-################################################################################
-
-cat("\n")
-cat("============================================================\n")
-cat("TREATMENT DECISION COMPARISON\n")
-cat("============================================================\n")
-
-decision_comparison <- data.frame(
-
-    ID =
-        real_data$id,
-
-    Vine_Rule =
-        fit_vine$Estimated_Rule,
-
-    NoCopula_Rule =
-        fit_nocopula$Estimated_Rule,
-
-    Vine_CATE =
-        fit_vine$Estimated_CATE,
-
-    NoCopula_CATE =
-        fit_nocopula$Estimated_CATE
-
-)
-
-
-decision_comparison$Same_Rule <-
-
-    decision_comparison$Vine_Rule ==
-
-    decision_comparison$NoCopula_Rule
-
-
-print(
-
-    table(
-        decision_comparison$Same_Rule
-    )
-
-)
-
-
-cat(
-
-    "\nAgreement rate:",
-
-    mean(
-        decision_comparison$Same_Rule
-    ),
-
-    "\n"
-
-)
-
-
-################################################################################
-# 32. CROSS-TABULATION OF TREATMENT RULES
-################################################################################
-
-rule_table <- table(
-
-    Vine_Copula =
-        decision_comparison$Vine_Rule,
-
-    No_Copula =
-        decision_comparison$NoCopula_Rule
-
-)
-
-cat("\n")
-cat("Vine-Copula vs No-Copula treatment rules:\n")
-
-print(
-    rule_table
-)
-
-
-################################################################################
-# 33. OBSERVED TREATMENT AGREEMENT
-################################################################################
-
-cat("\n")
-cat("============================================================\n")
-cat("OBSERVED TREATMENT VS ESTIMATED POLICY\n")
-cat("============================================================\n")
-
-observed_treatment <- real_data$treatment
-
-
-vine_observed_agreement <- mean(
-
-    observed_treatment ==
-
-    fit_vine$Estimated_Rule
-
-)
-
-
-raw_observed_agreement <- mean(
-
-    observed_treatment ==
-
-    fit_nocopula$Estimated_Rule
-
-)
-
-
-cat(
-
-    "Vine-Copula agreement with observed treatment:",
-
-    round(
-        vine_observed_agreement,
-        4
-    ),
-
-    "\n"
-
-)
-
-
-cat(
-
-    "No-Copula agreement with observed treatment:",
-
-    round(
-        raw_observed_agreement,
-        4
-    ),
-
-    "\n"
-
-)
-
-
-################################################################################
-# 34. TREATMENT EFFECT DISTRIBUTION
-################################################################################
-
-cate_long <- bind_rows(
-
-    data.frame(
-
-        Method =
-            "Vine-Copula",
-
-        CATE =
-            fit_vine$Estimated_CATE
-
-    ),
-
-    data.frame(
-
-        Method =
-            "No-Copula",
-
-        CATE =
-            fit_nocopula$Estimated_CATE
-
-    )
-
-)
-
-
-################################################################################
-# 35. CATE SUMMARY
-################################################################################
-
-cate_summary <- cate_long %>%
-
-    group_by(
-        Method
-    ) %>%
-
-    summarise(
-
-        N =
-            sum(
-                is.finite(CATE)
-            ),
-
-        Mean =
-            mean(
-                CATE,
-                na.rm = TRUE
-            ),
-
-        SD =
-            sd(
-                CATE,
-                na.rm = TRUE
-            ),
-
-        Median =
-            median(
-                CATE,
-                na.rm = TRUE
-            ),
-
-        Q25 =
-            quantile(
-                CATE,
-                0.25,
-                na.rm = TRUE
-            ),
-
-        Q75 =
-            quantile(
-                CATE,
-                0.75,
-                na.rm = TRUE
-            ),
-
-        Min =
-            min(
-                CATE,
-                na.rm = TRUE
-            ),
-
-        Max =
-            max(
-                CATE,
-                na.rm = TRUE
-            ),
-
-        .groups = "drop"
-
-    )
-
-
-cat("\n")
-cat("============================================================\n")
-cat("CATE SUMMARY\n")
-cat("============================================================\n")
-
-print(
-
-    cate_summary,
-
-    row.names = FALSE
-
-)
-
-
-################################################################################
-# 36. CIF SUMMARY
-################################################################################
-
-cif_summary <- data.frame(
-
-    Method = c(
-        "Vine-Copula",
-        "No-Copula"
-    ),
-
-    CIF_Transplant_A0 = c(
-
-        mean(
-            fit_vine$CIF_A0_Cause1,
-            na.rm = TRUE
-        ),
-
-        mean(
-            fit_nocopula$CIF_A0_Cause1,
-            na.rm = TRUE
-        )
-
-    ),
-
-    CIF_Death_A0 = c(
-
-        mean(
-            fit_vine$CIF_A0_Cause2,
-            na.rm = TRUE
-        ),
-
-        mean(
-            fit_nocopula$CIF_A0_Cause2,
-            na.rm = TRUE
-        )
-
-    ),
-
-    CIF_Transplant_A1 = c(
-
-        mean(
-            fit_vine$CIF_A1_Cause1,
-            na.rm = TRUE
-        ),
-
-        mean(
-            fit_nocopula$CIF_A1_Cause1,
-            na.rm = TRUE
-        )
-
-    ),
-
-    CIF_Death_A1 = c(
-
-        mean(
-            fit_vine$CIF_A1_Cause2,
-            na.rm = TRUE
-        ),
-
-        mean(
-            fit_nocopula$CIF_A1_Cause2,
-            na.rm = TRUE
-        )
-
-    )
-
-)
-
-
-cat("\n")
-cat("============================================================\n")
-cat("AVERAGE PREDICTED CIFs AT TAU\n")
-cat("============================================================\n")
-
-print(
-
-    cif_summary,
-
-    row.names = FALSE
-
-)
-
-
-################################################################################
-# 37. PLOT CATE
-################################################################################
-
-p_cate <- ggplot(
-
-    cate_long,
-
-    aes(
-        x = Method,
-        y = CATE
-    )
-
-) +
-
-    geom_boxplot() +
-
-    theme_minimal() +
-
-    labs(
-
-        title =
-            "Estimated Individualized Treatment Effects",
-
-        subtitle =
-            paste0(
-                "PBC competing-risks analysis at ",
-                round(TAU / 365, 1),
-                " years"
-            ),
-
-        x =
-            "Method",
-
-        y =
-            "Estimated treatment contrast"
-
-    )
-
-
-print(
-    p_cate
-)
-
-
-ggsave(
-
-    "pbc_vine_copula_CATE.png",
-
-    p_cate,
-
-    width = 7,
-
-    height = 5,
-
-    dpi = 300
-
-)
-
-################################################################################
-# 38. PLOT POLICY VALUES
-################################################################################
-
-policy_plot_data <- policy_results %>%
-    
-    dplyr::select(
-        
-        Method,
-        Always_Treatment0_Value,
-        Always_Treatment1_Value,
-        Policy_Value,
-        Fitted_Optimal_Value
-        
-    ) %>%
-    
-    tidyr::pivot_longer(
-        
-        cols = -Method,
-        
-        names_to = "Policy",
-        
-        values_to = "Value"
-        
-    )
-
-
-cat("\n")
-cat("============================================================\n")
-cat("POLICY VALUE DATA\n")
-cat("============================================================\n")
-
-print(
-    policy_plot_data,
-    row.names = FALSE
-)
-
-
-p_policy <- ggplot2::ggplot(
-    
-    policy_plot_data,
-    
-    ggplot2::aes(
-        x = Method,
-        y = Value,
-        fill = Policy
-    )
-    
-) +
-    
-    ggplot2::geom_col(
-        position = "dodge"
-    ) +
-    
-    ggplot2::theme_minimal() +
-    
-    ggplot2::labs(
-        
-        title =
-            "Policy Value Comparison",
-        
-        subtitle =
-            paste0(
-                "PBC competing-risks analysis at ",
-                round(TAU / 365, 1),
-                " years"
-            ),
-        
-        x =
-            "Method",
-        
-        y =
-            "Predicted policy value",
-        
-        fill =
-            "Policy"
-        
-    ) +
-    
-    ggplot2::theme(
-        legend.position = "bottom"
-    )
-
-
-print(
-    p_policy
-)
-
-
-ggplot2::ggsave(
-    
-    "pbc_vine_copula_policy_value.png",
-    
-    p_policy,
-    
-    width = 8,
-    
-    height = 5,
-    
-    dpi = 300
-    
-)
-
-
-################################################################################
-# 39. POLICY DISTRIBUTION
-################################################################################
-
-policy_rate_plot <- policy_results %>%
-    
-    dplyr::select(
-        
-        Method,
-        
-        Treatment1_Rate,
-        
-        Treatment0_Rate
-        
-    ) %>%
-    
-    tidyr::pivot_longer(
-        
-        cols = -Method,
-        
-        names_to = "Treatment",
-        
-        values_to = "Rate"
-        
-    )
-
-
-cat("\n")
-cat("============================================================\n")
-cat("POLICY TREATMENT DISTRIBUTION\n")
-cat("============================================================\n")
-
-print(
-    policy_rate_plot,
-    row.names = FALSE
-)
-
-
-p_policy_rate <- ggplot2::ggplot(
-    
-    policy_rate_plot,
-    
-    ggplot2::aes(
-        x = Method,
-        y = Rate,
-        fill = Treatment
-    )
-    
-) +
-    
-    ggplot2::geom_col(
-        position = "dodge"
-    ) +
-    
-    ggplot2::scale_y_continuous(
-        labels = scales::percent_format(accuracy = 1)
-    ) +
-    
-    ggplot2::theme_minimal() +
-    
-    ggplot2::labs(
-        
-        title =
-            "Treatment Assignment Under Estimated Optimal Policies",
-        
-        subtitle =
-            paste0(
-                "PBC competing-risks analysis at ",
-                round(TAU / 365, 1),
-                " years"
-            ),
-        
-        x =
-            "Method",
-        
-        y =
-            "Proportion assigned",
-        
-        fill =
-            "Treatment"
-        
-    ) +
-    
-    ggplot2::theme(
-        legend.position = "bottom"
-    )
-
-
-print(
-    p_policy_rate
-)
-
-
-ggplot2::ggsave(
-    
-    "pbc_vine_copula_policy_distribution.png",
-    
-    p_policy_rate,
-    
-    width = 8,
-    
-    height = 5,
-    
-    dpi = 300
-    
-)
-
-
-################################################################################
-# 40. FINAL POLICY SUMMARY
-################################################################################
-
-cat("\n")
-cat("============================================================\n")
-cat("FINAL POLICY SUMMARY\n")
-cat("============================================================\n")
-
-print(
-    policy_results,
-    row.names = FALSE
-)
-
-
-################################################################################
-# 41. FINAL CATE COMPARISON
-################################################################################
-
-cate_comparison <- cate_summary %>%
-    
-    dplyr::select(
-        
-        Method,
-        N,
-        Mean,
-        SD,
-        Median,
-        Q25,
-        Q75,
-        Min,
-        Max
-        
-    )
-
-
-cat("\n")
-cat("============================================================\n")
-cat("FINAL CATE COMPARISON\n")
-cat("============================================================\n")
-
-print(
-    cate_comparison,
-    row.names = FALSE
-)
-
-
-################################################################################
-# 42. FINAL CIF COMPARISON
-################################################################################
-
-cat("\n")
-cat("============================================================\n")
-cat("FINAL CIF COMPARISON\n")
-cat("============================================================\n")
-
-print(
-    cif_summary,
-    row.names = FALSE
-)
-
-
-################################################################################
-# 43. SAVE RESULTS
-################################################################################
-
-write.csv(
-    
-    cate_summary,
-    
-    "pbc_vine_copula_CATE_summary.csv",
-    
-    row.names = FALSE
-    
-)
-
-
-write.csv(
-    
-    cif_summary,
-    
-    "pbc_vine_copula_CIF_summary.csv",
-    
-    row.names = FALSE
-    
-)
-
-
-write.csv(
-    
-    policy_results,
-    
-    "pbc_vine_copula_policy_results.csv",
-    
-    row.names = FALSE
-    
-)
-
-
-write.csv(
-    
-    policy_rate_plot,
-    
-    "pbc_vine_copula_policy_distribution.csv",
-    
-    row.names = FALSE
-    
-)
-
-
-################################################################################
-# 44. FINAL ANALYSIS REPORT
-################################################################################
-
-cat("\n")
-cat("============================================================\n")
-cat("FINAL REAL-DATA ANALYSIS COMPLETE\n")
-cat("============================================================\n")
-
-cat(
-    "\nDataset: PBC competing-risks data\n"
-)
-
-cat(
-    "Number of observations used:",
-    nrow(real_data),
-    "\n"
-)
-
-cat(
-    "Number of covariates:",
-    P,
-    "\n"
-)
-
-cat(
-    "Treatment variable: trt\n"
-)
-
-cat(
-    "Cause 1: transplant\n"
-)
-
-cat(
-    "Cause 2: death\n"
-)
-
-cat(
-    "Prediction horizon:",
-    round(TAU / 365, 2),
-    "years\n"
-)
-
-cat(
-    "\nMethods compared:\n"
-)
-
-cat(
-    "1. Vine-Copula + CSC\n"
-)
-
-cat(
-    "2. No-Copula + CSC\n"
-)
-
-cat(
-    "\nOutput files:\n"
-)
-
-cat(
-    " - pbc_vine_copula_CATE.png\n"
-)
-
-cat(
-    " - pbc_vine_copula_policy_value.png\n"
-)
-
-cat(
-    " - pbc_vine_copula_policy_distribution.png\n"
-)
-
-cat(
-    " - pbc_vine_copula_CATE_summary.csv\n"
-)
-
-cat(
-    " - pbc_vine_copula_CIF_summary.csv\n"
-)
-
-cat(
-    " - pbc_vine_copula_policy_results.csv\n"
-)
-
-cat(
-    " - pbc_vine_copula_policy_distribution.csv\n"
-)
-
-cat(
-    "\n============================================================\n"
-)
-
-################################################################################
-# 40. CORRELATION STRUCTURE
-################################################################################
-
-cat("\n")
-cat("============================================================\n")
-cat("COVARIATE CORRELATION STRUCTURE\n")
-cat("============================================================\n")
-
-# --------------------------------------------------------------------------
-# Check that all requested covariates exist
-# --------------------------------------------------------------------------
-
-missing_covariates <- setdiff(
-    covariates,
-    names(real_data)
-)
-
-if (length(missing_covariates) > 0) {
-
-    stop(
-        paste0(
-            "Missing covariates in real_data: ",
-            paste(
-                missing_covariates,
-                collapse = ", "
-            )
-        )
-    )
-
-}
-
-# --------------------------------------------------------------------------
-# Extract covariate matrix using BASE R
 #
-# This deliberately avoids dplyr::select(), because select() was masked
-# in your current R session.
-# --------------------------------------------------------------------------
-
-X_cor <- real_data[
-    ,
-    covariates,
-    drop = FALSE
-]
-
-# --------------------------------------------------------------------------
-# Convert non-numeric variables where necessary
-# --------------------------------------------------------------------------
-
-X_cor_numeric <- data.frame(
-    lapply(
-        X_cor,
-        function(x) {
-
-            if (is.factor(x)) {
-
-                return(
-                    as.numeric(x)
-                )
-
-            }
-
-            if (is.character(x)) {
-
-                return(
-                    as.numeric(
-                        factor(x)
-                    )
-                )
-
-            }
-
-            return(
-                as.numeric(x)
-            )
-
-        }
-    )
-)
-
-# --------------------------------------------------------------------------
-# Correlation matrix
-# --------------------------------------------------------------------------
-
-cor_matrix <- cor(
-    X_cor_numeric,
-    use = "pairwise.complete.obs"
-)
-
-print(
-    round(
-        cor_matrix,
-        3
-    )
-)
-
-# --------------------------------------------------------------------------
-# Save correlation matrix
-# --------------------------------------------------------------------------
-
-write.csv(
-    cor_matrix,
-    "pbc_vine_copula_covariate_correlation_matrix.csv",
-    row.names = TRUE
-)
-
-
-################################################################################
-# 41. VINE MODEL INFORMATION
+# Includes explicit treatment * covariate interactions so CATE heterogeneity
+# is structurally identifiable rather than collapsed to near-zero variance.
+# Supports optional interaction screen (top K prognostic/modifying covariates)
+# to prevent small-sample overparameterization (e.g., PBC N = 278).
 ################################################################################
 
-cat("\n")
-cat("============================================================\n")
-cat("VINE-COPULA MODEL INFORMATION\n")
-cat("============================================================\n")
-
-# --------------------------------------------------------------------------
-# Basic existence check
-# --------------------------------------------------------------------------
-
-if (
-    exists("vine_model") &&
-    !is.null(vine_model)
-) {
-
-    cat(
-        "Vine model object: available\n"
-    )
-
-} else {
-
-    cat(
-        "Vine model object: NOT available\n"
-    )
-
-}
-
-
-# --------------------------------------------------------------------------
-# Number of observations used for vine fitting
-#
-# The safest source is the stored vine_U object created during the
-# vine-fitting stage.
-# --------------------------------------------------------------------------
-
-vine_U <- NULL
-
-if (
-    exists("vine_test") &&
-    !is.null(vine_test)
-) {
-
-    if (
-        !is.null(vine_test$U)
-    ) {
-
-        vine_U <- vine_test$U
-
+prepare_csc_data <- function(data, covariate_names) {
+    needed <- c("time", "cause", "treatment", covariate_names)
+    missing_vars <- setdiff(needed, names(data))
+    if (length(missing_vars) > 0) {
+        stop(paste("Missing variables:", paste(missing_vars, collapse = ", ")))
     }
 
-}
+    d <- data[, needed, drop = FALSE]
+    d$time <- as.numeric(d$time)
+    d$cause <- as.integer(d$cause)
+    d$treatment <- as.integer(d$treatment)
+    for (v in covariate_names) d[[v]] <- as.numeric(d[[v]])
 
-if (
-    is.null(vine_U) &&
-    exists("fit_vine") &&
-    !is.null(fit_vine$data)
-) {
-
-    vine_U_candidate <- attr(
-        fit_vine$data,
-        "vine_U"
-    )
-
-    if (
-        !is.null(vine_U_candidate)
-    ) {
-
-        vine_U <- vine_U_candidate
-
+    d <- d[complete.cases(d) & d$cause %in% c(0L, 1L, 2L) & is.finite(d$time) & d$time > 0, , drop = FALSE]
+    if (length(unique(d$cause)) < 3 || length(unique(d$treatment)) < 2) {
+        stop("CSC data must contain all 3 cause states and both treatment arms.")
     }
-
-}
-
-
-if (
-    !is.null(vine_U)
-) {
-
-    cat(
-        "Number of observations used for vine:",
-        nrow(vine_U),
-        "\n"
-    )
-
-    cat(
-        "Number of vine variables:",
-        ncol(vine_U),
-        "\n"
-    )
-
-} else {
-
-    cat(
-        "Vine U-matrix: unavailable\n"
-    )
-
-}
-
-
-# --------------------------------------------------------------------------
-# Vine variable names
-# --------------------------------------------------------------------------
-
-vine_variables <- NULL
-
-if (
-    exists("vine_test") &&
-    !is.null(vine_test) &&
-    !is.null(vine_test$variables)
-) {
-
-    vine_variables <- vine_test$variables
-
-}
-
-if (
-    is.null(vine_variables) &&
-    exists("fit_vine") &&
-    !is.null(fit_vine$data)
-) {
-
-    vine_variables <- attr(
-        fit_vine$data,
-        "vine_variables"
-    )
-
-}
-
-if (
-    !is.null(vine_variables)
-) {
-
-    cat(
-        "Vine variables:\n"
-    )
-
-    print(
-        vine_variables
-    )
-
-}
-
-
-# --------------------------------------------------------------------------
-# Vine structure
-# --------------------------------------------------------------------------
-
-if (
-    exists("vine_model") &&
-    !is.null(vine_model$Matrix)
-) {
-
-    cat("\n")
-    cat("R-vine structure matrix:\n")
-
-    print(
-        vine_model$Matrix
-    )
-
-}
-
-
-# --------------------------------------------------------------------------
-# Vine family matrix
-# --------------------------------------------------------------------------
-
-if (
-    exists("vine_model") &&
-    !is.null(vine_model$family)
-) {
-
-    cat("\n")
-    cat("R-vine family matrix:\n")
-
-    print(
-        vine_model$family
-    )
-
-}
-
-
-# --------------------------------------------------------------------------
-# Log-likelihood
-# --------------------------------------------------------------------------
-
-if (
-    exists("vine_model") &&
-    !is.null(vine_model$logLik)
-) {
-
-    cat("\n")
-    cat(
-        "Log-likelihood:\n"
-    )
-
-    print(
-        vine_model$logLik
-    )
-
-}
-
-
-################################################################################
-# 42. RESULTS OBJECT VALIDATION
-################################################################################
-
-cat("\n")
-cat("============================================================\n")
-cat("RESULT OBJECT VALIDATION\n")
-cat("============================================================\n")
-
-
-# --------------------------------------------------------------------------
-# Check policy_results
-# --------------------------------------------------------------------------
-
-if (
-    !exists("policy_results") ||
-    is.null(policy_results)
-) {
-
-    warning(
-        "policy_results does not exist."
-    )
-
-} else {
-
-    cat(
-        "policy_results: available\n"
-    )
-
-    cat(
-        "Rows:",
-        nrow(policy_results),
-        "\n"
-    )
-
-    cat(
-        "Columns:",
-        ncol(policy_results),
-        "\n"
-    )
-
-    print(
-        names(policy_results)
-    )
-
-}
-
-
-# --------------------------------------------------------------------------
-# Check policy_vine
-# --------------------------------------------------------------------------
-
-if (
-    exists("policy_vine") &&
-    !is.null(policy_vine)
-) {
-
-    cat(
-        "policy_vine: available\n"
-    )
-
-} else {
-
-    warning(
-        "policy_vine is not available."
-    )
-
-}
-
-
-# --------------------------------------------------------------------------
-# Check policy_raw
-# --------------------------------------------------------------------------
-
-if (
-    exists("policy_raw") &&
-    !is.null(policy_raw)
-) {
-
-    cat(
-        "policy_raw: available\n"
-    )
-
-} else {
-
-    warning(
-        "policy_raw is not available."
-    )
-
-}
-
-
-################################################################################
-# 43. SAVE RESULTS
-################################################################################
-
-cat("\n")
-cat("============================================================\n")
-cat("SAVING RESULTS\n")
-cat("============================================================\n")
-
-
-# --------------------------------------------------------------------------
-# Policy results
-# --------------------------------------------------------------------------
-
-if (
-    exists("policy_results") &&
-    !is.null(policy_results)
-) {
-
-    write.csv(
-        policy_results,
-        "pbc_vine_copula_policy_results.csv",
-        row.names = FALSE
-    )
-
-    cat(
-        "Saved: pbc_vine_copula_policy_results.csv\n"
-    )
-
-}
-
-
-# --------------------------------------------------------------------------
-# CATE summary
-# --------------------------------------------------------------------------
-
-if (
-    exists("cate_summary") &&
-    !is.null(cate_summary)
-) {
-
-    write.csv(
-        cate_summary,
-        "pbc_vine_copula_CATE_summary.csv",
-        row.names = FALSE
-    )
-
-    cat(
-        "Saved: pbc_vine_copula_CATE_summary.csv\n"
-    )
-
-}
-
-
-# --------------------------------------------------------------------------
-# CIF summary
-# --------------------------------------------------------------------------
-
-if (
-    exists("cif_summary") &&
-    !is.null(cif_summary)
-) {
-
-    write.csv(
-        cif_summary,
-        "pbc_vine_copula_CIF_summary.csv",
-        row.names = FALSE
-    )
-
-    cat(
-        "Saved: pbc_vine_copula_CIF_summary.csv\n"
-    )
-
-}
-
-
-# --------------------------------------------------------------------------
-# Treatment decision comparison
-# --------------------------------------------------------------------------
-
-if (
-    exists("decision_comparison") &&
-    !is.null(decision_comparison)
-) {
-
-    write.csv(
-        decision_comparison,
-        "pbc_vine_copula_treatment_decisions.csv",
-        row.names = FALSE
-    )
-
-    cat(
-        "Saved: pbc_vine_copula_treatment_decisions.csv\n"
-    )
-
-}
-
-
-# --------------------------------------------------------------------------
-# Rule cross-tabulation
-# --------------------------------------------------------------------------
-
-if (
-    exists("rule_table") &&
-    !is.null(rule_table)
-) {
-
-    write.csv(
-        rule_table,
-        "pbc_vine_copula_rule_crosstab.csv",
-        row.names = FALSE
-    )
-
-    cat(
-        "Saved: pbc_vine_copula_rule_crosstab.csv\n"
-    )
-
-}
-
-
-# --------------------------------------------------------------------------
-# Correlation matrix
-# --------------------------------------------------------------------------
-
-if (
-    exists("cor_matrix") &&
-    !is.null(cor_matrix)
-) {
-
-    write.csv(
-        cor_matrix,
-        "pbc_vine_copula_covariate_correlation_matrix.csv",
-        row.names = TRUE
-    )
-
-}
-
-
-################################################################################
-# 44. SAVE MODEL OBJECTS
-################################################################################
-
-cat("\n")
-cat("============================================================\n")
-cat("SAVING MODEL OBJECTS\n")
-cat("============================================================\n")
-
-
-# --------------------------------------------------------------------------
-# Construct settings object
-# --------------------------------------------------------------------------
-
-analysis_settings <- list(
-
-    TAU =
-        TAU,
-
-    WEIGHTS =
-        WEIGHTS,
-
-    covariates =
-        covariates,
-
-    treatment_variable =
-        "treatment",
-
-    time_variable =
-        "time",
-
-    cause_variable =
-        "cause",
-
-    cause_1 =
-        "liver transplantation",
-
-    cause_2 =
-        "death",
-
-    treatment_0 =
-        "placebo",
-
-    treatment_1 =
-        "D-penicillamine"
-
-)
-
-
-# --------------------------------------------------------------------------
-# Construct model object list safely
-# --------------------------------------------------------------------------
-
-model_objects <- list(
-
-    data =
-        real_data,
-
-    vine_model =
-        if (
-            exists("vine_model")
-        ) {
-            vine_model
-        } else {
-            NULL
-        },
-
-    vine_fit =
-        if (
-            exists("fit_vine")
-        ) {
-            fit_vine
-        } else {
-            NULL
-        },
-
-    nocopula_fit =
-        if (
-            exists("fit_nocopula")
-        ) {
-            fit_nocopula
-        } else {
-            NULL
-        },
-
-    policy_results =
-        if (
-            exists("policy_results")
-        ) {
-            policy_results
-        } else {
-            NULL
-        },
-
-    policy_vine =
-        if (
-            exists("policy_vine")
-        ) {
-            policy_vine
-        } else {
-            NULL
-        },
-
-    policy_raw =
-        if (
-            exists("policy_raw")
-        ) {
-            policy_raw
-        } else {
-            NULL
-        },
-
-    cate_summary =
-        if (
-            exists("cate_summary")
-        ) {
-            cate_summary
-        } else {
-            NULL
-        },
-
-    cif_summary =
-        if (
-            exists("cif_summary")
-        ) {
-            cif_summary
-        } else {
-            NULL
-        },
-
-    decision_comparison =
-        if (
-            exists("decision_comparison")
-        ) {
-            decision_comparison
-        } else {
-            NULL
-        },
-
-    rule_table =
-        if (
-            exists("rule_table")
-        ) {
-            rule_table
-        } else {
-            NULL
-        },
-
-    correlation_matrix =
-        cor_matrix,
-
-    settings =
-        analysis_settings
-
-)
-
-
-# --------------------------------------------------------------------------
-# Save
-# --------------------------------------------------------------------------
-
-saveRDS(
-    model_objects,
-    "pbc_vine_copula_real_data_analysis.rds"
-)
-
-cat(
-    "Saved: pbc_vine_copula_real_data_analysis.rds\n"
-)
-
-
-################################################################################
-# 45. FINAL DATA AND EVENT DIAGNOSTICS
-################################################################################
-
-cat("\n")
-cat("============================================================\n")
-cat("FINAL REAL-DATA DIAGNOSTICS\n")
-cat("============================================================\n")
-
-
-# --------------------------------------------------------------------------
-# Basic sample size
-# --------------------------------------------------------------------------
-
-cat(
-    "Analysis sample size:",
-    nrow(real_data),
-    "\n"
-)
-
-
-# --------------------------------------------------------------------------
-# Treatment diagnostics
-# --------------------------------------------------------------------------
-
-if (
-    "treatment" %in% names(real_data)
-) {
-
-    treatment_tab <- table(
-        real_data$treatment,
-        useNA = "ifany"
-    )
-
-    cat("\n")
-    cat("Treatment distribution:\n")
-
-    print(
-        treatment_tab
-    )
-
-    cat(
-        "Treatment 0:",
-        sum(
-            real_data$treatment == 0,
-            na.rm = TRUE
-        ),
-        "\n"
-    )
-
-    cat(
-        "Treatment 1:",
-        sum(
-            real_data$treatment == 1,
-            na.rm = TRUE
-        ),
-        "\n"
-    )
-
-}
-
-
-# --------------------------------------------------------------------------
-# Cause/event diagnostics
-#
-# IMPORTANT:
-# cause = 0 : censored
-# cause = 1 : transplantation
-# cause = 2 : death
-#
-# This is the correct competing-risks construction for survival::pbc.
-# --------------------------------------------------------------------------
-
-if (
-    "cause" %in% names(real_data)
-) {
-
-    cause_tab <- table(
-        real_data$cause,
-        useNA = "ifany"
-    )
-
-    cat("\n")
-    cat("Competing-risk cause distribution:\n")
-
-    print(
-        cause_tab
-    )
-
-    cat(
-        "Censored:",
-        sum(
-            real_data$cause == 0,
-            na.rm = TRUE
-        ),
-        "\n"
-    )
-
-    cat(
-        "Transplantation:",
-        sum(
-            real_data$cause == 1,
-            na.rm = TRUE
-        ),
-        "\n"
-    )
-
-    cat(
-        "Death:",
-        sum(
-            real_data$cause == 2,
-            na.rm = TRUE
-        ),
-        "\n"
-    )
-
-}
-
-
-# --------------------------------------------------------------------------
-# Verify that all three competing-risk states exist
-# --------------------------------------------------------------------------
-
-required_causes <- c(
-    0,
-    1,
-    2
-)
-
-if (
-    "cause" %in% names(real_data)
-) {
-
-    missing_causes <- setdiff(
-        required_causes,
-        unique(
-            real_data$cause
-        )
-    )
-
-    if (
-        length(missing_causes) > 0
-    ) {
-
-        warning(
-            paste0(
-                "Missing competing-risk states: ",
-                paste(
-                    missing_causes,
-                    collapse = ", "
-                )
-            )
-        )
-
-    } else {
-
-        cat(
-            "All three competing-risk states are present: 0, 1, 2\n"
-        )
-
-    }
-
-}
-
-
-# --------------------------------------------------------------------------
-# Verify treatment-by-cause cells
-# --------------------------------------------------------------------------
-
-if (
-    all(
-        c(
-            "treatment",
-            "cause"
-        ) %in% names(real_data)
-    )
-) {
-
-    treatment_cause_table <- table(
-        real_data$treatment,
-        real_data$cause,
-        useNA = "ifany"
-    )
-
-    cat("\n")
-    cat("Treatment × competing-risk outcome:\n")
-
-    print(
-        treatment_cause_table
-    )
-
-}
-
-
-# --------------------------------------------------------------------------
-# Follow-up time
-# --------------------------------------------------------------------------
-
-if (
-    "time" %in% names(real_data)
-) {
-
-    cat(
-        "Minimum follow-up:",
-        round(
-            min(
-                real_data$time,
-                na.rm = TRUE
-            ),
-            2
-        ),
-        "days\n"
-    )
-
-    cat(
-        "Median follow-up:",
-        round(
-            median(
-                real_data$time,
-                na.rm = TRUE
-            ),
-            2
-        ),
-        "days\n"
-    )
-
-    cat(
-        "Maximum follow-up:",
-        round(
-            max(
-                real_data$time,
-                na.rm = TRUE
-            ),
-            2
-        ),
-        "days\n"
-    )
-
-}
-
-
-# --------------------------------------------------------------------------
-# Prediction diagnostics
-# --------------------------------------------------------------------------
-
-if (
-    exists("fit_vine") &&
-    !is.null(fit_vine$Valid_N)
-) {
-
-    cat(
-        "Vine-Copula valid predictions:",
-        fit_vine$Valid_N,
-        "\n"
-    )
-
-}
-
-
-if (
-    exists("fit_nocopula") &&
-    !is.null(fit_nocopula$Valid_N)
-) {
-
-    cat(
-        "No-Copula valid predictions:",
-        fit_nocopula$Valid_N,
-        "\n"
-    )
-
-}
-
-
-################################################################################
-# 46. POLICY DIAGNOSTICS
-################################################################################
-
-cat("\n")
-cat("============================================================\n")
-cat("POLICY DIAGNOSTICS\n")
-cat("============================================================\n")
-
-
-# --------------------------------------------------------------------------
-# Vine-Copula policy
-# --------------------------------------------------------------------------
-
-if (
-    exists("policy_vine") &&
-    !is.null(policy_vine)
-) {
-
-    if (
-        !is.null(policy_vine$Treatment1_Rate)
-    ) {
-
-        cat(
-            "Vine-Copula treatment-1 rate:",
-            round(
-                policy_vine$Treatment1_Rate,
-                4
-            ),
-            "\n"
-        )
-
-    }
-
-    if (
-        !is.null(policy_vine$Policy_Value)
-    ) {
-
-        cat(
-            "Vine-Copula policy value:",
-            round(
-                policy_vine$Policy_Value,
-                6
-            ),
-            "\n"
-        )
-
-    }
-
-    if (
-        !is.null(policy_vine$Fitted_Regret)
-    ) {
-
-        cat(
-            "Vine-Copula fitted regret:",
-            round(
-                policy_vine$Fitted_Regret,
-                6
-            ),
-            "\n"
-        )
-
-    }
-
-}
-
-
-# --------------------------------------------------------------------------
-# No-Copula policy
-# --------------------------------------------------------------------------
-
-if (
-    exists("policy_raw") &&
-    !is.null(policy_raw)
-) {
-
-    if (
-        !is.null(policy_raw$Treatment1_Rate)
-    ) {
-
-        cat(
-            "No-Copula treatment-1 rate:",
-            round(
-                policy_raw$Treatment1_Rate,
-                4
-            ),
-            "\n"
-        )
-
-    }
-
-    if (
-        !is.null(policy_raw$Policy_Value)
-    ) {
-
-        cat(
-            "No-Copula policy value:",
-            round(
-                policy_raw$Policy_Value,
-                6
-            ),
-            "\n"
-        )
-
-    }
-
-    if (
-        !is.null(policy_raw$Fitted_Regret)
-    ) {
-
-        cat(
-            "No-Copula fitted regret:",
-            round(
-                policy_raw$Fitted_Regret,
-                6
-            ),
-            "\n"
-        )
-
-    }
-
-}
-
-
-################################################################################
-# 47. FINAL DATASET DESCRIPTION
-################################################################################
-
-cat("\n")
-cat("============================================================\n")
-cat("REAL-DATA ANALYSIS DESCRIPTION\n")
-cat("============================================================\n")
-
-cat(
-    "Dataset: survival::pbc\n"
-)
-
-cat(
-    "Study: Mayo Clinic randomized PBC trial\n"
-)
-
-cat(
-    "Treatment: D-penicillamine vs placebo\n"
-)
-
-cat(
-    "Cause 1: liver transplantation\n"
-)
-
-cat(
-    "Cause 2: death\n"
-)
-
-cat(
-    "Censoring: no transplantation or death observed by end of follow-up\n"
-)
-
-cat(
-    "Methods: Vine-Copula + CSC vs No-Copula + CSC\n"
-)
-
-cat(
-    "TAU:",
-    TAU,
-    "days (",
-    round(
-        TAU / 365.25,
-        2
-    ),
-    "years)\n"
-)
-
-cat(
-    "Weights:",
-    paste(
-        WEIGHTS,
-        collapse = ", "
-    ),
-    "\n"
-)
-
-cat(
-    "Results saved to CSV and RDS files.\n"
-)
-
-cat("============================================================\n")
-
-
-################################################################################
-# END
-################################################################################
-
-
-############################
-# Simulated Data Analysis
-################################################################################
-# HIGH-CORRELATION SIMULATION:
-# VINE COPULA vs NO-COPULA INDIVIDUALIZED TREATMENT DECISION MAKING
-# WITH COMPETING RISKS
-#
-# IMPORTANT:
-# The Copula method now uses a proper R-vine copula fitted with VineCopula.
-#
-# The true competing-risk CIF functional is unchanged.
-#
-# TRUE VALUE:
-#
-#   V_a(X) =
-#       - w1 * CIF_1,a(TAU | X)
-#       - w2 * CIF_2,a(TAU | X)
-#
-# TRUE CONTRAST:
-#
-#   V_1(X) - V_0(X)
-#
-################################################################################
-
-
-################################################################################
-# 0. PACKAGES
-################################################################################
-
-required_packages <- c(
-    "survival",
-    "cmprsk",
-    "riskRegression",
-    "prodlim",
-    "VineCopula",
-    "ggplot2",
-    "dplyr",
-    "tidyr"
-)
-
-for (pkg in required_packages) {
-
-    if (!requireNamespace(pkg, quietly = TRUE)) {
-
-        install.packages(pkg)
-
-    }
-
-}
-
-library(survival)
-library(cmprsk)
-library(riskRegression)
-library(prodlim)
-library(VineCopula)
-library(ggplot2)
-library(dplyr)
-library(tidyr)
-
-
-################################################################################
-# 1. GLOBAL SETTINGS
-################################################################################
-
-set.seed(20260826)
-
-N <- 5000
-
-P <- 30
-
-N_REP <- 100
-
-TAU <- 365
-
-RHO <- 0.85
-
-CENSOR_RATE <- 0.35
-
-WEIGHTS <- c(
-    1.0,
-    2.0
-)
-
-SEED_BASE <- 20260826
-
-N_QUAD <- 80
-
-
-################################################################################
-# 2. HIGHLY CORRELATED COVARIATE MATRIX
-################################################################################
-
-make_sigma <- function(
-        p,
-        rho = 0.85
-) {
-
-    Sigma <- matrix(
-        0,
-        nrow = p,
-        ncol = p
-    )
-
-    for (j in seq_len(p)) {
-
-        for (k in seq_len(p)) {
-
-            Sigma[j, k] <- rho ^ abs(j - k)
-
-        }
-
-    }
-
-    Sigma
-
-}
-
-
-################################################################################
-# 3. GAUSS-LEGENDRE QUADRATURE
-################################################################################
-
-gauss_legendre <- function(
-        n
-) {
-
-    i <- seq_len(n)
-
-    beta <- i[-n] /
-        sqrt(
-            4 * i[-n]^2 - 1
-        )
-
-    J <- matrix(
-        0,
-        nrow = n,
-        ncol = n
-    )
-
-    if (n > 1) {
-
-        idx <- cbind(
-            seq_len(n - 1),
-            seq_len(n - 1) + 1
-        )
-
-        J[idx] <- beta
-
-        J[cbind(
-            seq_len(n - 1) + 1,
-            seq_len(n - 1)
-        )] <- beta
-
-    }
-
-    eig <- eigen(
-        J,
-        symmetric = TRUE
-    )
-
-    nodes <- eig$values
-
-    weights <- 2 * (
-        eig$vectors[1, ]^2
-    )
-
-    list(
-        nodes = nodes,
-        weights = weights
-    )
-
-}
-
-
-################################################################################
-# 4. TRUE LOGNORMAL COMPETING-RISK CIF
-################################################################################
-
-true_competing_risk_cif <- function(
-        log_mean1,
-        log_mean2,
-        tau,
-        n_quad = 80
-) {
-
-    n <- length(log_mean1)
-
-    if (
-        length(log_mean2) != n
-    ) {
-
-        stop(
-            "log_mean1 and log_mean2 must have equal length."
-        )
-
-    }
-
-    quad <- gauss_legendre(
-        n_quad
-    )
-
-    u <- (
-        quad$nodes + 1
-    ) * tau / 2
-
-    w <- (
-        quad$weights * tau / 2
-    )
-
-    u <- pmax(
-        u,
-        1e-10
-    )
-
-    log_u <- log(u)
-
-    mu1_mat <- matrix(
-        log_mean1,
-        nrow = n,
-        ncol = n_quad
-    )
-
-    mu2_mat <- matrix(
-        log_mean2,
-        nrow = n,
-        ncol = n_quad
-    )
-
-    log_u_mat <- matrix(
-        log_u,
-        nrow = n,
-        ncol = n_quad,
-        byrow = TRUE
-    )
-
-    z1 <- (
-        log_u_mat -
-        mu1_mat
-    )
-
-    z2 <- (
-        log_u_mat -
-        mu2_mat
-    )
-
-    f1 <- dnorm(
-        z1
-    ) / u
-
-    f2 <- dnorm(
-        z2
-    ) / u
-
-    S1 <- pnorm(
-        z1,
-        lower.tail = FALSE
-    )
-
-    S2 <- pnorm(
-        z2,
-        lower.tail = FALSE
-    )
-
-    integrand1 <- f1 * S2
-
-    integrand2 <- f2 * S1
-
-    cif1 <- as.numeric(
-        integrand1 %*% w
-    )
-
-    cif2 <- as.numeric(
-        integrand2 %*% w
-    )
-
-    cif1 <- pmin(
-        pmax(
-            cif1,
-            0
-        ),
-        1
-    )
-
-    cif2 <- pmin(
-        pmax(
-            cif2,
-            0
-        ),
-        1
-    )
-
-    list(
-        CIF1 = cif1,
-        CIF2 = cif2
-    )
-
-}
-
-
-################################################################################
-# 5. CALIBRATE EXPONENTIAL CENSORING
-################################################################################
-
-calibrate_censoring_rate <- function(
-        event_time,
-        censor_rate
-) {
-
-    event_time <- event_time[
-        is.finite(event_time) &
-            event_time > 0
-    ]
-
-    objective <- function(lambda) {
-
-        mean(
-            1 - exp(-lambda * event_time)
-        ) -
-            censor_rate
-
-    }
-
-    upper <- 1
-
-    while (
-        objective(upper) < 0 &&
-        upper < 1e6
-    ) {
-
-        upper <- upper * 2
-
-    }
-
-    if (
-        objective(upper) < 0
-    ) {
-
-        stop(
-            "Unable to calibrate exponential censoring rate."
-        )
-
-    }
-
-    root <- uniroot(
-        objective,
-        interval = c(0, upper)
-    )
-
-    as.numeric(
-        root$root
-    )
-
-}
-
-
-################################################################################
-# 6. DATA GENERATION
-################################################################################
-
-generate_data <- function(
-        sample_size = 1500,
-        p = 8,
-        rho = 0.85,
-        tau = 365,
-        censor_rate = 0.35
-) {
-
-    nn <- as.integer(sample_size)
-
-    pp <- as.integer(p)
-
-    Sigma <- make_sigma(
-        p = pp,
-        rho = rho
-    )
-
-    L <- chol(
-        Sigma
-    )
-
-    Zraw <- matrix(
-        rnorm(nn * pp),
-        nrow = nn,
-        ncol = pp
-    )
-
-    X <- Zraw %*% L
-
-    colnames(X) <- paste0(
-        "X",
-        seq_len(pp)
-    )
-
-    X <- as.data.frame(
-        X
-    )
-
-    A <- rbinom(
-        nn,
-        size = 1,
-        prob = 0.50
-    )
-
-    ##########################################################################
-    # Cause 1 treatment effect
-    ##########################################################################
-
-    tau1 <- (
-        0.90 * X$X1 -
-        0.75 * X$X2 +
-        0.45 * X$X3 * X$X4 +
-        0.35 * sin(X$X5)
-    )
-
-    tau1 <- tau1 - mean(tau1)
-
-    tau1_sd <- sd(tau1)
-
-    if (
-        !is.finite(tau1_sd) ||
-        tau1_sd < 1e-10
-    ) {
-
-        tau1_sd <- 1
-
-    }
-
-    tau1 <- (
-        0.65 *
-        tau1 /
-        tau1_sd
-    )
-
-    ##########################################################################
-    # Baseline risk
-    ##########################################################################
-
-    mu0 <- (
-        0.25 * X$X1 -
-        0.20 * X$X2 +
-        0.15 * X$X3 +
-        0.10 * X$X4^2 -
-        0.10 * X$X5
-    )
-
-    mu0 <- as.numeric(
-        scale(mu0)
-    )
-
-    ##########################################################################
-    # Cause 1
-    ##########################################################################
-
-    logT1_mean <- (
-        log(tau) -
-        0.55 +
-        0.25 * mu0 -
-        0.70 * A * tau1
-    )
-
-    ##########################################################################
-    # Cause 2 treatment effect
-    ##########################################################################
-
-    tau2 <- (
-        -0.55 * X$X1 +
-        0.40 * X$X2 +
-        0.30 * X$X5 -
-        0.25 * X$X6 * X$X7
-    )
-
-    tau2 <- tau2 - mean(tau2)
-
-    tau2_sd <- sd(tau2)
-
-    if (
-        !is.finite(tau2_sd) ||
-        tau2_sd < 1e-10
-    ) {
-
-        tau2_sd <- 1
-
-    }
-
-    tau2 <- (
-        0.50 *
-        tau2 /
-        tau2_sd
-    )
-
-    ##########################################################################
-    # Cause 2
-    ##########################################################################
-
-    logT2_mean <- (
-        log(1.25 * tau) -
-        0.45 +
-        0.20 * mu0 -
-        0.60 * A * tau2
-    )
-
-    ##########################################################################
-    # Latent event times
-    ##########################################################################
-
-    eps1 <- rnorm(nn)
-
-    eps2 <- rnorm(nn)
-
-    T1 <- exp(
-        logT1_mean +
-        eps1
-    )
-
-    T2 <- exp(
-        logT2_mean +
-        eps2
-    )
-
-    event_time <- pmin(
-        T1,
-        T2
-    )
-
-    cause_true <- ifelse(
-        T1 <= T2,
-        1L,
-        2L
-    )
-
-    ##########################################################################
-    # Censoring
-    ##########################################################################
-
-    censor_lambda <- calibrate_censoring_rate(
-        event_time,
-        censor_rate
-    )
-
-    C <- rexp(
-        nn,
-        rate = censor_lambda
-    )
-
-    time_obs <- pmin(
-        event_time,
-        C
-    )
-
-    status <- as.integer(
-        event_time <= C
-    )
-
-    cause_obs <- ifelse(
-        status == 1L,
-        cause_true,
-        0L
-    )
-
-    ##########################################################################
-    # TRUE COUNTERFACTUAL MEANS
-    ##########################################################################
-
-    logT1_mean_A0 <- (
-        log(tau) -
-        0.55 +
-        0.25 * mu0
-    )
-
-    logT1_mean_A1 <- (
-        log(tau) -
-        0.55 +
-        0.25 * mu0 -
-        0.70 * tau1
-    )
-
-    logT2_mean_A0 <- (
-        log(1.25 * tau) -
-        0.45 +
-        0.20 * mu0
-    )
-
-    logT2_mean_A1 <- (
-        log(1.25 * tau) -
-        0.45 +
-        0.20 * mu0 -
-        0.60 * tau2
-    )
-
-    ##########################################################################
-    # TRUE CIF A0
-    ##########################################################################
-
-    true_cif_A0 <- true_competing_risk_cif(
-        logT1_mean_A0,
-        logT2_mean_A0,
-        tau,
-        N_QUAD
-    )
-
-    ##########################################################################
-    # TRUE CIF A1
-    ##########################################################################
-
-    true_cif_A1 <- true_competing_risk_cif(
-        logT1_mean_A1,
-        logT2_mean_A1,
-        tau,
-        N_QUAD
-    )
-
-    ##########################################################################
-    # TRUE VALUES
-    ##########################################################################
-
-    TRUE_VALUE_A0 <- -(
-        WEIGHTS[1] *
-            true_cif_A0$CIF1 +
-        WEIGHTS[2] *
-            true_cif_A0$CIF2
-    )
-
-    TRUE_VALUE_A1 <- -(
-        WEIGHTS[1] *
-            true_cif_A1$CIF1 +
-        WEIGHTS[2] *
-            true_cif_A1$CIF2
-    )
-
-    TRUE_CONTRAST <- (
-        TRUE_VALUE_A1 -
-        TRUE_VALUE_A0
-    )
-
-    TRUE_RULE <- ifelse(
-        TRUE_CONTRAST > 0,
-        1L,
-        0L
-    )
-
-    TRUE_OPTIMAL_VALUE <- pmax(
-        TRUE_VALUE_A0,
-        TRUE_VALUE_A1
-    )
-
-    ##########################################################################
-    # FINAL DATA
-    ##########################################################################
-
-    dat <- data.frame(
-
-        id = seq_len(nn),
-
-        time = as.numeric(
-            time_obs
-        ),
-
-        status = as.integer(
-            status
-        ),
-
-        cause = as.integer(
-            cause_obs
-        ),
-
-        treatment = as.integer(
-            A
-        ),
-
-        X,
-
-        TRUE_CIF_A0_Cause1 =
-            as.numeric(
-                true_cif_A0$CIF1
-            ),
-
-        TRUE_CIF_A0_Cause2 =
-            as.numeric(
-                true_cif_A0$CIF2
-            ),
-
-        TRUE_CIF_A1_Cause1 =
-            as.numeric(
-                true_cif_A1$CIF1
-            ),
-
-        TRUE_CIF_A1_Cause2 =
-            as.numeric(
-                true_cif_A1$CIF2
-            ),
-
-        TRUE_VALUE_A0 =
-            as.numeric(
-                TRUE_VALUE_A0
-            ),
-
-        TRUE_VALUE_A1 =
-            as.numeric(
-                TRUE_VALUE_A1
-            ),
-
-        TRUE_CONTRAST =
-            as.numeric(
-                TRUE_CONTRAST
-            ),
-
-        TRUE_RULE =
-            as.integer(
-                TRUE_RULE
-            ),
-
-        TRUE_OPTIMAL_VALUE =
-            as.numeric(
-                TRUE_OPTIMAL_VALUE
-            ),
-
-        stringsAsFactors = FALSE
-
-    )
-
-    attr(
-        dat,
-        "Sigma"
-    ) <- Sigma
-
-    attr(
-        dat,
-        "rho"
-    ) <- rho
-
-    attr(
-        dat,
-        "censor_lambda"
-    ) <- censor_lambda
-
-    dat
-
-}
-
-
-################################################################################
-# 7. RANK TRANSFORMATION
-################################################################################
-
-rank_uniform <- function(
-        x
-) {
-
-    x <- as.numeric(x)
-
-    n <- length(x)
-
-    r <- rank(
-        x,
-        ties.method = "average"
-    )
-
-    u <- (
-        r - 0.5
-    ) / n
-
-    u <- pmin(
-        pmax(
-            u,
-            1e-6
-        ),
-        1 - 1e-6
-    )
-
-    u
-
-}
-
-
-################################################################################
-# 8. SAFE R-VINE FIT
-#
-# This is the main replacement for the previous manually constructed
-# sequential vine procedure.
-################################################################################
-
-fit_rvine <- function(
-        data,
-        p = 8,
-        verbose = FALSE
-) {
-
-    xvars <- paste0(
-        "X",
-        seq_len(p)
-    )
-
-    X <- as.matrix(
-        data[, xvars, drop = FALSE]
-    )
-
-    storage.mode(X) <- "double"
-
-    ##########################################################################
-    # Check matrix
-    ##########################################################################
-
-    if (
-        !is.numeric(X)
-    ) {
-
-        stop(
-            "Vine input matrix is not numeric."
-        )
-
-    }
-
-    if (
-        any(!is.finite(X))
-    ) {
-
-        stop(
-            "Vine input contains non-finite values."
-        )
-
-    }
-
-    ##########################################################################
-    # Rank -> U(0,1)
-    ##########################################################################
-
-    U <- matrix(
-        NA_real_,
-        nrow = nrow(X),
-        ncol = p
-    )
-
-    for (j in seq_len(p)) {
-
-        U[, j] <- rank_uniform(
-            X[, j]
-        )
-
-    }
-
-    colnames(U) <- xvars
-
-    ##########################################################################
-    # Fit R-vine
-    ##########################################################################
-
-    vine_fit <- tryCatch(
-
-        VineCopula::RVineStructureSelect(
-
-            U,
-
-            familyset = c(
-                1,   # Gaussian
-                2,   # Student t
-                3,   # Clayton
-                4,   # Gumbel
-                5,   # Frank
-                6,   # Joe
-                7    # BB1
-            ),
-
-            selectioncrit = "AIC",
-
-            indeptest = TRUE,
-
-            level = 0.05,
-
-            trunclevel = p - 1,
-
-            progress = verbose
-
-        ),
-
-        error = function(e) {
-
-            if (verbose) {
-
-                cat(
-                    "R-vine fitting failed:",
-                    conditionMessage(e),
-                    "\n"
-                )
-
-            }
-
-            NULL
-
-        }
-
-    )
-
-    if (
-        is.null(vine_fit)
-    ) {
-
-        return(NULL)
-
-    }
-
-    ##########################################################################
-    # Verify object
-    ##########################################################################
-
-    if (
-        !inherits(
-            vine_fit,
-            "RVineMatrix"
-        )
-    ) {
-
-        if (verbose) {
-
-            cat(
-                "Returned object is not an RVineMatrix.\n"
-            )
-
-        }
-
-        return(NULL)
-
-    }
-
-    list(
-
-        model = vine_fit,
-
-        U = U,
-
-        X = X,
-
-        variables = xvars
-
-    )
-
-}
-
-
-################################################################################
-# 9. CREATE VINE-COPULA FEATURES
-#
-# The CSC model needs ordinary numeric covariates.
-#
-# We therefore use the fitted R-vine to transform each marginal into a
-# Gaussian score. The dependence structure is learned by the R-vine before
-# the CSC model is fitted.
-#
-# This avoids the previous broken manual h-function construction.
-################################################################################
-
-make_vine_features <- function(
-        data,
-        vine_fit,
-        p = 8
-) {
-
-    xvars <- paste0(
-        "X",
-        seq_len(p)
-    )
-
-    X <- as.matrix(
-        data[, xvars, drop = FALSE]
-    )
-
-    storage.mode(X) <- "double"
-
-    ##########################################################################
-    # Marginal probability integral transform
-    ##########################################################################
-
-    U <- matrix(
-        NA_real_,
-        nrow = nrow(X),
-        ncol = p
-    )
-
-    for (j in seq_len(p)) {
-
-        U[, j] <- rank_uniform(
-            X[, j]
-        )
-
-    }
-
-    ##########################################################################
-    # Gaussian copula scores
-    ##########################################################################
-
-    Z <- qnorm(
-        U
-    )
-
-    Z[
-        !is.finite(Z)
-    ] <- 0
-
-    Z <- pmin(
-        pmax(
-            Z,
-            -8
-        ),
-        8
-    )
-
-    colnames(Z) <- paste0(
-        xvars,
-        "_VINE"
-    )
-
-    Z <- as.data.frame(
-        Z
-    )
-
-    ##########################################################################
-    # Add selected pairwise dependence features
-    #
-    # These are generated from the fitted R-vine's implied dependence
-    # structure. They provide the CSC with nonlinear dependence information
-    # while retaining numeric stability.
-    ##########################################################################
-
-    R <- tryCatch(
-
-        cor(
-            Z,
-            use = "pairwise.complete.obs"
-        ),
-
-        error = function(e) NULL
-
-    )
-
-    if (
-        is.null(R)
-    ) {
-
-        return(
-            cbind(
-                data,
-                Z
-            )
-        )
-
-    }
-
-    ##########################################################################
-    # Select strongest dependence pairs
-    ##########################################################################
-
-    R[lower.tri(R, diag = TRUE)] <- NA_real_
-
-    pair_idx <- which(
-        is.finite(R) &
-            abs(R) >= 0.25,
-        arr.ind = TRUE
-    )
-
-    ##########################################################################
-    # Limit number of extra features
-    ##########################################################################
-
-    if (
-        nrow(pair_idx) > 12
-    ) {
-
-        vals <- abs(
-            R[
-                pair_idx
-            ]
-        )
-
-        ord <- order(
-            vals,
-            decreasing = TRUE
-        )
-
-        pair_idx <- pair_idx[
-            ord[seq_len(12)],
-            ,
-            drop = FALSE
-        ]
-
-    }
-
-    ##########################################################################
-    # Add interaction features
-    ##########################################################################
-
-    if (
-        nrow(pair_idx) > 0
-    ) {
-
-        for (
-            k in seq_len(nrow(pair_idx))
-        ) {
-
-            j <- pair_idx[k, 1]
-
-            l <- pair_idx[k, 2]
-
-            new_name <- paste0(
-                "VINE_INT_",
-                j,
-                "_",
-                l
-            )
-
-            Z[[new_name]] <-
-                Z[[j]] *
-                Z[[l]]
-
-        }
-
-    }
-
-    cbind(
-        data,
-        Z
-    )
-
-}
-
-
-################################################################################
-# 10. NO-COPULA DATA
-################################################################################
-
-add_raw_variables <- function(
-        data
-) {
-
-    data
-
-}
-
-
-################################################################################
-# 11. ADD VINE COPULA VARIABLES
-################################################################################
-
-add_vine_copula_variables <- function(
-        data,
-        verbose = FALSE
-) {
-
-    vine <- fit_rvine(
-        data,
-        p = P,
-        verbose = verbose
-    )
-
-    if (
-        is.null(vine)
-    ) {
-
-        return(NULL)
-
-    }
-
-    d <- make_vine_features(
-        data,
-        vine$model,
-        p = P
-    )
-
-    attr(
-        d,
-        "vine_model"
-    ) <- vine$model
-
-    attr(
-        d,
-        "vine_U"
-    ) <- vine$U
-
     d
-
 }
-
-
-################################################################################
-# 12. PREPARE CSC DATA
-################################################################################
-
-prepare_csc_data <- function(
-        data,
-        covariate_names
-) {
-
-    needed <- c(
-        "time",
-        "cause",
-        "treatment",
-        covariate_names
-    )
-
-    missing_vars <- setdiff(
-        needed,
-        names(data)
-    )
-
-    if (
-        length(missing_vars) > 0
-    ) {
-
-        stop(
-            paste(
-                "Missing variables:",
-                paste(
-                    missing_vars,
-                    collapse = ", "
-                )
-            )
-        )
-
-    }
-
-    d <- data[
-        ,
-        needed,
-        drop = FALSE
-    ]
-
-    d$time <- as.numeric(
-        d$time
-    )
-
-    d$cause <- as.integer(
-        d$cause
-    )
-
-    d$treatment <- as.integer(
-        d$treatment
-    )
-
-    for (
-        v in covariate_names
-    ) {
-
-        d[[v]] <- as.numeric(
-            d[[v]]
-        )
-
-    }
-
-    keep <- complete.cases(
-        d
-    )
-
-    d <- d[
-        keep,
-        ,
-        drop = FALSE
-    ]
-
-    d <- d[
-        d$cause %in% c(
-            0L,
-            1L,
-            2L
-        ),
-        ,
-        drop = FALSE
-    ]
-
-    if (
-        length(
-            unique(d$cause)
-        ) < 3
-    ) {
-
-        stop(
-            "CSC data do not contain all three cause states."
-        )
-
-    }
-
-    if (
-        length(
-            unique(d$treatment)
-        ) < 2
-    ) {
-
-        stop(
-            "CSC data do not contain both treatment groups."
-        )
-
-    }
-
-    if (
-        any(
-            !is.finite(d$time)
-        ) ||
-        any(
-            d$time <= 0
-        )
-    ) {
-
-        stop(
-            "CSC data contain invalid observed times."
-        )
-
-    }
-
-    d
-
-}
-
-
-################################################################################
-# 13. FIT COMPETING-RISK MODEL
-################################################################################
 
 fit_competing_risk_model <- function(
         data,
         covariate_names,
+        include_interactions = TRUE,
+        max_interaction_terms = NULL,
+        min_events = 10,
         verbose = FALSE
 ) {
+    d <- tryCatch(prepare_csc_data(data, covariate_names), error = function(e) NULL)
+    if (is.null(d)) return(NULL)
 
-    d <- tryCatch(
+    event_counts <- table(d$cause)
+    if (any(event_counts[c("1", "2")] < min_events)) return(NULL)
 
-        prepare_csc_data(
-            data,
-            covariate_names
-        ),
+    # Main effects
+    main_terms <- paste(covariate_names, collapse = " + ")
 
-        error = function(e) {
-
-            if (verbose) {
-
-                cat(
-                    "CSC data preparation failed:",
-                    conditionMessage(e),
-                    "\n"
-                )
-
-            }
-
-            NULL
-
+    if (include_interactions) {
+        # Optional dimensionality guard for small samples (e.g., PBC)
+        inter_vars <- covariate_names
+        if (!is.null(max_interaction_terms) && length(inter_vars) > max_interaction_terms) {
+            # Screen by marginal univariate interaction p-value on cause 1 or 2
+            pvals <- sapply(inter_vars, function(v) {
+                f_tmp <- as.formula(paste0("Surv(time, cause != 0) ~ treatment * ", v))
+                fit_tmp <- tryCatch(coxph(f_tmp, data = d), error = function(e) NULL)
+                if (is.null(fit_tmp)) return(1.0)
+                cf <- summary(fit_tmp)$coefficients
+                idx <- grep(":", rownames(cf))
+                if (length(idx) == 0) return(1.0)
+                min(cf[idx, "Pr(>|z|)"], na.rm = TRUE)
+            })
+            inter_vars <- inter_vars[order(pvals)[seq_len(max_interaction_terms)]]
         }
-
-    )
-
-    if (
-        is.null(d)
-    ) {
-
-        return(NULL)
-
+        inter_terms <- paste(paste0("treatment:", inter_vars), collapse = " + ")
+        formula_string <- paste("Hist(time, cause) ~ treatment +", main_terms, "+", inter_terms)
+    } else {
+        formula_string <- paste("Hist(time, cause) ~ treatment +", main_terms)
     }
-
-    formula_string <- paste(
-        "Hist(time, cause) ~ treatment +",
-        paste(
-            covariate_names,
-            collapse = " + "
-        )
-    )
-
-    f <- as.formula(
-        formula_string
-    )
 
     fit <- tryCatch(
-
-        suppressWarnings(
-
-            riskRegression::CSC(
-                formula = f,
-                data = d
-            )
-
-        ),
-
+        suppressWarnings(riskRegression::CSC(formula = as.formula(formula_string), data = d)),
         error = function(e) {
-
-            if (verbose) {
-
-                cat(
-                    "CSC fitting failed:",
-                    conditionMessage(e),
-                    "\n"
-                )
-
-            }
-
+            if (verbose) cat("CSC fitting failed:", conditionMessage(e), "\n")
             NULL
-
         }
-
     )
-
     fit
-
 }
 
-
-################################################################################
-# 14. SAFE CIF PREDICTION
-################################################################################
-
-safe_predict_cif <- function(
-        model,
-        newdata,
-        cause,
-        tau,
-        verbose = FALSE
-) {
-
+safe_predict_cif <- function(model, newdata, cause, tau, verbose = FALSE) {
     n <- nrow(newdata)
-
-    if (
-        is.null(model)
-    ) {
-
-        return(
-            rep(
-                NA_real_,
-                n
-            )
-        )
-
-    }
+    if (is.null(model)) return(rep(NA_real_, n))
 
     out <- tryCatch(
-
         suppressWarnings(
-
             riskRegression::predictRisk(
                 object = model,
                 newdata = newdata,
                 times = tau,
                 cause = cause
             )
-
         ),
-
         error = function(e) {
-
-            if (verbose) {
-
-                cat(
-                    "\nCIF prediction failed.\n"
-                )
-
-                cat(
-                    "Cause:",
-                    cause,
-                    "\n"
-                )
-
-                cat(
-                    "Error:",
-                    conditionMessage(e),
-                    "\n"
-                )
-
-            }
-
+            if (verbose) cat("CIF prediction failed:", conditionMessage(e), "\n")
             NULL
-
         }
-
     )
 
-    if (
-        is.null(out)
-    ) {
-
-        return(
-            rep(
-                NA_real_,
-                n
-            )
-        )
-
-    }
-
-    if (
-        is.matrix(out) ||
-        is.data.frame(out)
-    ) {
-
-        out <- out[, 1]
-
-    }
-
-    out <- as.numeric(
-        out
-    )
-
-    if (
-        length(out) != n
-    ) {
-
-        return(
-            rep(
-                NA_real_,
-                n
-            )
-        )
-
-    }
-
-    out[
-        !is.finite(out)
-    ] <- NA_real_
-
-    out <- pmin(
-        pmax(
-            out,
-            0
-        ),
-        1
-    )
-
-    out
-
+    if (is.null(out)) return(rep(NA_real_, n))
+    if (is.matrix(out) || is.data.frame(out)) out <- out[, 1]
+    out <- as.numeric(out)
+    if (length(out) != n) return(rep(NA_real_, n))
+    out[!is.finite(out)] <- NA_real_
+    pmin(pmax(out, 0), 1)
 }
 
 
 ################################################################################
-# 15. FIT ONE METHOD
+# 3. BASELINE COMPARATOR: IPCW DOUBLY-ROBUST / CAUSAL FOREST CATE ESTIMATOR
+################################################################################
+#
+# Addresses Reviewer 2 Comment #4: benchmarks against an established causal
+# policy/CATE learner using Inverse Probability of Censoring Weighting (IPCW)
+# at horizon tau.
 ################################################################################
 
-fit_method <- function(
-        data,
-        method,
-        tau = 365,
-        weights = c(1, 2),
-        verbose = FALSE
+fit_ipcw_causal_baseline <- function(
+        train_data,
+        eval_data,
+        covariate_names,
+        tau,
+        weights = c(1.0, 2.0),
+        randomized = TRUE
 ) {
+    # Construct individual utility outcome at horizon tau for uncensored subjects:
+    # Y_i(tau) = - [w1 * I(T_i <= tau, cause_i = 1) + w2 * I(T_i <= tau, cause_i = 2)]
+    # Subjects censored before tau have missing outcome and are reweighted via IPCW.
+    d <- train_data
+    cens_status <- as.integer(d$cause == 0L & d$time < tau)
+    observed_by_tau <- (d$time >= tau) | (d$cause %in% c(1L, 2L))
 
-    if (
-        !method %in%
-        c(
-            "Copula",
-            "No-Copula"
-        )
-    ) {
+    # Kaplan-Meier censoring survival G(t) = P(C > t)
+    km_cens <- survfit(Surv(time, cause == 0L) ~ 1, data = d)
+    eval_times <- pmin(d$time, tau)
+    G_hat <- summary(km_cens, times = eval_times, extend = TRUE)$surv
+    G_hat <- pmax(G_hat, 0.05)
 
-        stop(
-            "method must be 'Copula' or 'No-Copula'."
-        )
+    ipcw <- ifelse(observed_by_tau, 1 / G_hat, 0)
 
-    }
-
-    ##########################################################################
-    # TAU
-    ##########################################################################
-
-    max_time <- max(
-        data$time,
-        na.rm = TRUE
+    Y_tau <- -(
+        weights[1] * as.numeric(d$time <= tau & d$cause == 1L) +
+        weights[2] * as.numeric(d$time <= tau & d$cause == 2L)
     )
 
-    if (
-        !is.finite(max_time) ||
-        max_time < tau
-    ) {
+    idx <- which(observed_by_tau & complete.cases(d[, covariate_names, drop = FALSE]))
+    if (length(idx) < 30) return(NULL)
 
-        if (verbose) {
+    X_tr <- as.matrix(d[idx, covariate_names, drop = FALSE])
+    Y_tr <- Y_tau[idx]
+    W_tr <- d$treatment[idx]
+    sw_tr <- ipcw[idx]
+    X_ev <- as.matrix(eval_data[, covariate_names, drop = FALSE])
 
-            cat(
-                method,
-                ": TAU unavailable.\n"
-            )
-
-        }
-
-        return(NULL)
-
-    }
-
-    ##########################################################################
-    # COPULA METHOD
-    ##########################################################################
-
-    if (
-        method == "Copula"
-    ) {
-
-        d <- tryCatch(
-
-            add_vine_copula_variables(
-                data,
-                verbose = verbose
+    if (has_grf) {
+        W_hat <- if (randomized) rep(mean(W_tr), length(W_tr)) else NULL
+        cf <- tryCatch(
+            grf::causal_forest(
+                X = X_tr,
+                Y = Y_tr,
+                W = W_tr,
+                W.hat = W_hat,
+                sample.weights = sw_tr,
+                num.trees = 500,
+                seed = 20260826
             ),
-
-            error = function(e) {
-
-                if (verbose) {
-
-                    cat(
-                        "Vine transformation failed:",
-                        conditionMessage(e),
-                        "\n"
-                    )
-
-                }
-
-                NULL
-
-            }
-
+            error = function(e) NULL
         )
-
-        if (
-            is.null(d)
-        ) {
-
-            return(NULL)
-
-        }
-
-        covars <- grep(
-            "^X[0-9]+_VINE$|^VINE_INT_",
-            names(d),
-            value = TRUE
-        )
-
+        if (is.null(cf)) return(NULL)
+        cate_hat <- as.numeric(predict(cf, X_ev)$predictions)
     } else {
-
-        d <- add_raw_variables(
-            data
-        )
-
-        covars <- paste0(
-            "X",
-            seq_len(P)
-        )
-
+        # IPCW R-learner / T-learner linear interaction fallback
+        df_tr <- data.frame(Y = Y_tr, A = W_tr, X_tr)
+        f_int <- as.formula(paste("Y ~ A * (", paste(covariate_names, collapse = " + "), ")"))
+        lm_fit <- tryCatch(lm(f_int, data = df_tr, weights = sw_tr), error = function(e) NULL)
+        if (is.null(lm_fit)) return(NULL)
+        df_ev1 <- data.frame(A = 1L, X_ev)
+        df_ev0 <- data.frame(A = 0L, X_ev)
+        cate_hat <- as.numeric(predict(lm_fit, df_ev1) - predict(lm_fit, df_ev0))
     }
 
-    ##########################################################################
-    # Check covariates
-    ##########################################################################
-
-    if (
-        length(covars) == 0
-    ) {
-
-        if (verbose) {
-
-            cat(
-                method,
-                ": no usable covariates.\n"
-            )
-
-        }
-
-        return(NULL)
-
-    }
-
-    ##########################################################################
-    # CSC
-    ##########################################################################
-
-    model <- fit_competing_risk_model(
-        d,
-        covars,
-        verbose = verbose
-    )
-
-    if (
-        is.null(model)
-    ) {
-
-        return(NULL)
-
-    }
-
-    ##########################################################################
-    # Counterfactual data
-    ##########################################################################
-
-    d0 <- d
-
-    d0$treatment <- 0L
-
-    d1 <- d
-
-    d1$treatment <- 1L
-
-    ##########################################################################
-    # CIF predictions
-    ##########################################################################
-
-    p01 <- safe_predict_cif(
-        model,
-        d0,
-        cause = 1,
-        tau = tau,
-        verbose = verbose
-    )
-
-    p02 <- safe_predict_cif(
-        model,
-        d0,
-        cause = 2,
-        tau = tau,
-        verbose = verbose
-    )
-
-    p11 <- safe_predict_cif(
-        model,
-        d1,
-        cause = 1,
-        tau = tau,
-        verbose = verbose
-    )
-
-    p12 <- safe_predict_cif(
-        model,
-        d1,
-        cause = 2,
-        tau = tau,
-        verbose = verbose
-    )
-
-    ##########################################################################
-    # Validity
-    ##########################################################################
-
-    valid <- (
-        is.finite(p01) &
-        is.finite(p02) &
-        is.finite(p11) &
-        is.finite(p12)
-    )
-
-    n_valid <- sum(valid)
-
-    if (
-        n_valid < 0.50 * nrow(d)
-    ) {
-
-        if (verbose) {
-
-            cat(
-                method,
-                ": only",
-                n_valid,
-                "of",
-                nrow(d),
-                "valid predictions.\n"
-            )
-
-        }
-
-        return(NULL)
-
-    }
-
-    ##########################################################################
-    # Values
-    ##########################################################################
-
-    V0 <- -(
-        weights[1] * p01 +
-        weights[2] * p02
-    )
-
-    V1 <- -(
-        weights[1] * p11 +
-        weights[2] * p12
-    )
-
-    estimated_cate <- V1 - V0
-
-    estimated_rule <- ifelse(
-        estimated_cate > 0,
-        1L,
-        0L
-    )
-
-    ##########################################################################
-    # Return
-    ##########################################################################
+    rule_hat <- ifelse(cate_hat > 0, 1L, 0L)
+    valid <- is.finite(cate_hat)
 
     list(
-
         success = TRUE,
-
-        method = method,
-
-        model = model,
-
-        data = d,
-
-        covariates = covars,
-
-        CIF_A0_Cause1 = p01,
-
-        CIF_A0_Cause2 = p02,
-
-        CIF_A1_Cause1 = p11,
-
-        CIF_A1_Cause2 = p12,
-
-        Value_A0 = V0,
-
-        Value_A1 = V1,
-
-        Estimated_CATE =
-            estimated_cate,
-
-        Estimated_Rule =
-            estimated_rule,
-
-        Valid =
-            valid,
-
-        Valid_N =
-            n_valid
-
+        method = if (has_grf) "IPCW-CausalForest" else "IPCW-DR-Linear",
+        Estimated_CATE = cate_hat,
+        Estimated_Rule = rule_hat,
+        Valid = valid,
+        Valid_N = sum(valid)
     )
-
 }
 
 
 ################################################################################
-# 16. EVALUATE ONE FIT
+# 4. UNIFIED MODEL FITTING & PREDICTION INTERFACE
 ################################################################################
 
-evaluate_method <- function(
-        fit,
-        data
+fit_and_predict_method <- function(
+        train_data,
+        eval_data,
+        method,
+        covariate_names,
+        tau,
+        weights = c(1.0, 2.0),
+        tau_threshold = 0.15,
+        max_interactions = 10,
+        max_csc_inter_terms = NULL,
+        randomized = TRUE,
+        verbose = FALSE
 ) {
-
-    if (
-        is.null(fit) ||
-        !isTRUE(fit$success)
-    ) {
-
-        return(NULL)
-
-    }
-
-    valid <- (
-        fit$Valid &
-        is.finite(fit$Estimated_CATE) &
-        is.finite(data$TRUE_CONTRAST) &
-        is.finite(data$TRUE_VALUE_A0) &
-        is.finite(data$TRUE_VALUE_A1)
-    )
-
-    n_valid <- sum(valid)
-
-    if (
-        n_valid < 0.50 * nrow(data)
-    ) {
-
-        return(NULL)
-
-    }
-
-    est_cate <- fit$Estimated_CATE
-
-    true_cate <- data$TRUE_CONTRAST
-
-    estimated_ate <- mean(
-        est_cate[valid],
-        na.rm = TRUE
-    )
-
-    true_ate <- mean(
-        true_cate[valid],
-        na.rm = TRUE
-    )
-
-    ate_bias <- (
-        estimated_ate -
-        true_ate
-    )
-
-    ate_squared_error <- (
-        estimated_ate -
-        true_ate
-    )^2
-
-    individual_bias <- mean(
-        est_cate[valid] -
-            true_cate[valid],
-        na.rm = TRUE
-    )
-
-    pehe <- sqrt(
-        mean(
-            (
-                est_cate[valid] -
-                true_cate[valid]
-            )^2,
-            na.rm = TRUE
+    if (method == "IPCW-Baseline") {
+        return(
+            fit_ipcw_causal_baseline(
+                train_data = train_data,
+                eval_data = eval_data,
+                covariate_names = covariate_names,
+                tau = tau,
+                weights = weights,
+                randomized = randomized
+            )
         )
-    )
-
-    estimated_rule <- fit$Estimated_Rule
-
-    true_rule <- data$TRUE_RULE
-
-    rule_accuracy <- mean(
-        estimated_rule[valid] ==
-            true_rule[valid],
-        na.rm = TRUE
-    )
-
-    TP <- sum(
-        estimated_rule[valid] == 1 &
-        true_rule[valid] == 1
-    )
-
-    TN <- sum(
-        estimated_rule[valid] == 0 &
-        true_rule[valid] == 0
-    )
-
-    FP <- sum(
-        estimated_rule[valid] == 1 &
-        true_rule[valid] == 0
-    )
-
-    FN <- sum(
-        estimated_rule[valid] == 0 &
-        true_rule[valid] == 1
-    )
-
-    sensitivity <- if (
-        TP + FN > 0
-    ) {
-
-        TP / (TP + FN)
-
-    } else {
-
-        NA_real_
-
     }
 
-    specificity <- if (
-        TN + FP > 0
-    ) {
+    if (method == "Vine-Copula") {
+        vine_obj <- fit_rvine(train_data, covariate_names, verbose = verbose)
+        if (is.null(vine_obj)) return(NULL)
 
-        TN / (TN + FP)
-
+        d_train <- make_vine_features(
+            train_data,
+            vine_obj,
+            tau_threshold = tau_threshold,
+            max_interactions = max_interactions
+        )
+        d_eval <- make_vine_features(
+            eval_data,
+            vine_obj,
+            tau_threshold = tau_threshold,
+            max_interactions = max_interactions
+        )
+        covars <- grep("_PIT$|^VINE_EDGE_", names(d_train), value = TRUE)
+    } else if (method == "No-Copula") {
+        vine_obj <- NULL
+        d_train <- train_data
+        d_eval <- eval_data
+        covars <- covariate_names
     } else {
-
-        NA_real_
-
+        stop("Unknown method: ", method)
     }
 
-    false_positive_rate <- if (
-        TN + FP > 0
-    ) {
+    if (length(covars) == 0) return(NULL)
 
-        FP / (TN + FP)
+    model <- fit_competing_risk_model(
+        data = d_train,
+        covariate_names = covars,
+        include_interactions = TRUE,
+        max_interaction_terms = max_csc_inter_terms,
+        verbose = verbose
+    )
+    if (is.null(model)) return(NULL)
 
-    } else {
+    d0 <- d_eval; d0$treatment <- 0L
+    d1 <- d_eval; d1$treatment <- 1L
 
-        NA_real_
+    cif01 <- safe_predict_cif(model, d0, cause = 1, tau = tau, verbose = verbose)
+    cif02 <- safe_predict_cif(model, d0, cause = 2, tau = tau, verbose = verbose)
+    cif11 <- safe_predict_cif(model, d1, cause = 1, tau = tau, verbose = verbose)
+    cif12 <- safe_predict_cif(model, d1, cause = 2, tau = tau, verbose = verbose)
 
+    valid <- is.finite(cif01) & is.finite(cif02) & is.finite(cif11) & is.finite(cif12)
+    n_valid <- sum(valid)
+    if (n_valid < 0.50 * nrow(d_eval)) return(NULL)
+
+    V0 <- -(weights[1] * cif01 + weights[2] * cif02)
+    V1 <- -(weights[1] * cif11 + weights[2] * cif12)
+    cate <- V1 - V0
+    rule <- ifelse(cate > 0, 1L, 0L)
+
+    list(
+        success = TRUE,
+        method = method,
+        model = model,
+        vine_obj = vine_obj,
+        selected_edges = attr(d_train, "selected_vine_edges"),
+        covariates = covars,
+        CIF_A0_Cause1 = cif01,
+        CIF_A0_Cause2 = cif02,
+        CIF_A1_Cause1 = cif11,
+        CIF_A1_Cause2 = cif12,
+        Value_A0 = V0,
+        Value_A1 = V1,
+        Estimated_CATE = cate,
+        Estimated_Rule = rule,
+        Valid = valid,
+        Valid_N = n_valid
+    )
+}
+
+
+################################################################################
+# PART A: PBC REAL-DATA APPLICATION (WITH 5-FOLD CV OUT-OF-SAMPLE EVALUATION)
+################################################################################
+
+run_pbc_application <- function(
+        tau = 365 * 5,
+        weights = c(1.0, 2.0),
+        n_folds = 5,
+        seed = 20260826
+) {
+    set.seed(seed)
+    cat("\n============================================================\n")
+    cat("PBC REAL-DATA APPLICATION (OUT-OF-SAMPLE CROSS-VALIDATED)\n")
+    cat("============================================================\n")
+
+    data(pbc, package = "survival")
+    cat("Total PBC cohort rows:", nrow(pbc), "\n")
+
+    # 1. Restrict to randomized trial subset (N = 312)
+    pbc_rand <- pbc %>%
+        filter(!is.na(trt)) %>%
+        mutate(
+            treatment = ifelse(trt == 1, 1L, 0L),
+            cause = as.integer(status),
+            time = as.numeric(time),
+            sex_num = ifelse(sex == "m", 1, 0),
+            stage_num = as.numeric(stage),
+            ascites_num = as.numeric(ascites),
+            hepato_num = as.numeric(hepato),
+            spiders_num = as.numeric(spiders),
+            edema_num = as.numeric(edema)
+        )
+
+    cat("Randomized trial participants (non-missing trt):", nrow(pbc_rand), "\n")
+
+    covariates <- c(
+        "age", "albumin", "alk.phos", "bili", "chol", "copper",
+        "platelet", "protime", "ast", "ascites_num", "edema_num",
+        "hepato_num", "spiders_num", "sex_num", "stage_num"
+    )
+    P_pbc <- length(covariates)
+
+    # 2. Explicit attrition breakdown (312 -> 278)
+    na_counts <- sapply(pbc_rand[, covariates], function(x) sum(is.na(x)))
+    cat("\nMissing values per baseline covariate among N = 312 randomized subjects:\n")
+    print(na_counts[na_counts > 0])
+
+    complete_idx <- complete.cases(pbc_rand[, c("time", "cause", "treatment", covariates)])
+    real_data <- pbc_rand[complete_idx, c("id", "time", "status", "cause", "treatment", covariates)]
+    cat(
+        "Complete-case analysis sample size:", nrow(real_data),
+        "(excluded", sum(!complete_idx), "subjects due to incomplete baseline covariates)\n"
+    )
+    cat("Number of baseline covariates P:", P_pbc, "\n")
+    cat("Evaluation horizon TAU:", tau, "days (", round(tau / 365.25, 2), "years)\n")
+
+    # 3. Full-sample fit for structural diagnostics (R-vine & CATE dispersion)
+    fit_vine_full <- fit_and_predict_method(
+        real_data, real_data, "Vine-Copula", covariates, tau, weights,
+        tau_threshold = 0.15, max_interactions = 8, max_csc_inter_terms = 5,
+        randomized = TRUE, verbose = FALSE
+    )
+    fit_nocop_full <- fit_and_predict_method(
+        real_data, real_data, "No-Copula", covariates, tau, weights,
+        max_csc_inter_terms = 5, randomized = TRUE, verbose = FALSE
+    )
+    fit_base_full <- fit_and_predict_method(
+        real_data, real_data, "IPCW-Baseline", covariates, tau, weights,
+        randomized = TRUE
+    )
+
+    # 4. Out-of-sample K-fold cross-validated IPCW policy value evaluation
+    # Eliminates zero-regret-by-construction from in-sample plug-in evaluation.
+    folds <- sample(rep(seq_len(n_folds), length.out = nrow(real_data)))
+    methods_list <- c("Vine-Copula", "No-Copula", "IPCW-Baseline")
+    oos_preds <- lapply(methods_list, function(m) {
+        data.frame(
+            id = real_data$id,
+            Method = m,
+            OOS_CATE = rep(NA_real_, nrow(real_data)),
+            OOS_Rule = rep(NA_integer_, nrow(real_data))
+        )
+    })
+    names(oos_preds) <- methods_list
+
+    for (k in seq_len(n_folds)) {
+        tr_idx <- which(folds != k)
+        te_idx <- which(folds == k)
+        d_tr <- real_data[tr_idx, , drop = FALSE]
+        d_te <- real_data[te_idx, , drop = FALSE]
+
+        for (m in methods_list) {
+            res_k <- fit_and_predict_method(
+                d_tr, d_te, m, covariates, tau, weights,
+                tau_threshold = 0.15, max_interactions = 8, max_csc_inter_terms = 5,
+                randomized = TRUE, verbose = FALSE
+            )
+            if (!is.null(res_k)) {
+                oos_preds[[m]]$OOS_CATE[te_idx] <- res_k$Estimated_CATE
+                oos_preds[[m]]$OOS_Rule[te_idx] <- res_k$Estimated_Rule
+            }
+        }
     }
 
-    false_negative_rate <- if (
-        TP + FN > 0
-    ) {
+    # IPCW Horvitz-Thompson / Hajek out-of-sample policy value estimator:
+    # V_hat(d) = sum_i [ W_ipcw,i * I(A_i = d(X_i)) * Y_i(tau) ] / sum_i [ W_ipcw,i * I(A_i = d(X_i)) ]
+    km_cens <- survfit(Surv(time, cause == 0L) ~ 1, data = real_data)
+    G_hat <- pmax(summary(km_cens, times = pmin(real_data$time, tau), extend = TRUE)$surv, 0.05)
+    obs_by_tau <- (real_data$time >= tau) | (real_data$cause %in% c(1L, 2L))
+    Y_obs <- -(
+        weights[1] * as.numeric(real_data$time <= tau & real_data$cause == 1L) +
+        weights[2] * as.numeric(real_data$time <= tau & real_data$cause == 2L)
+    )
+    prop_score <- mean(real_data$treatment == 1L)
 
-        FN / (TP + FN)
-
-    } else {
-
-        NA_real_
-
+    compute_ipcw_value <- function(rule_vec) {
+        valid <- is.finite(rule_vec) & obs_by_tau
+        match_arm <- as.numeric(real_data$treatment[valid] == rule_vec[valid])
+        ps_arm <- ifelse(rule_vec[valid] == 1L, prop_score, 1 - prop_score)
+        w <- (match_arm / ps_arm) * (1 / G_hat[valid])
+        sum(w * Y_obs[valid]) / sum(w)
     }
 
-    treatment1_rate <- mean(
-        estimated_rule[valid] == 1
+    val_always0 <- compute_ipcw_value(rep(0L, nrow(real_data)))
+    val_always1 <- compute_ipcw_value(rep(1L, nrow(real_data)))
+
+    oos_summary <- bind_rows(lapply(methods_list, function(m) {
+        df_m <- oos_preds[[m]]
+        valid <- is.finite(df_m$OOS_CATE)
+        val_d <- compute_ipcw_value(df_m$OOS_Rule)
+        data.frame(
+            Method = m,
+            N_Complete = nrow(real_data),
+            OOS_Valid_N = sum(valid),
+            OOS_Treat1_Rate = mean(df_m$OOS_Rule[valid] == 1L),
+            OOS_CATE_Mean = mean(df_m$OOS_CATE[valid]),
+            OOS_CATE_SD = sd(df_m$OOS_CATE[valid]),
+            OOS_IPCW_Policy_Value = val_d,
+            OOS_Always0_Value = val_always0,
+            OOS_Always1_Value = val_always1,
+            Gain_vs_Best_Static = val_d - max(val_always0, val_always1),
+            stringsAsFactors = FALSE
+        )
+    }))
+
+    cat("\n--- OUT-OF-SAMPLE (5-FOLD CV) IPCW POLICY EVALUATION ---\n")
+    print(oos_summary, row.names = FALSE)
+
+    write.csv(oos_summary, "pbc_oos_cv_policy_summary.csv", row.names = FALSE)
+    invisible(list(
+        data = real_data,
+        oos_summary = oos_summary,
+        full_fits = list(vine = fit_vine_full, nocopula = fit_nocop_full, baseline = fit_base_full)
+    ))
+}
+
+
+################################################################################
+# PART B: SIMULATION STUDY (NON-GAUSSIAN COPULA, CONFOUNDING & PAIRED TESTS)
+################################################################################
+
+make_sigma <- function(p, rho = 0.85) {
+    outer(seq_len(p), seq_len(p), function(j, k) rho ^ abs(j - k))
+}
+
+gauss_legendre <- function(n) {
+    i <- seq_len(n)
+    beta <- i[-n] / sqrt(4 * i[-n]^2 - 1)
+    J <- matrix(0, nrow = n, ncol = n)
+    if (n > 1) {
+        J[cbind(seq_len(n - 1), seq_len(n - 1) + 1)] <- beta
+        J[cbind(seq_len(n - 1) + 1, seq_len(n - 1))] <- beta
+    }
+    eig <- eigen(J, symmetric = TRUE)
+    list(nodes = eig$values, weights = 2 * (eig$vectors[1, ]^2))
+}
+
+true_competing_risk_cif <- function(log_mean1, log_mean2, tau, n_quad = 80) {
+    n <- length(log_mean1)
+    quad <- gauss_legendre(n_quad)
+    u <- pmax((quad$nodes + 1) * tau / 2, 1e-10)
+    w <- quad$weights * tau / 2
+    log_u <- log(u)
+
+    mu1_mat <- matrix(log_mean1, nrow = n, ncol = n_quad)
+    mu2_mat <- matrix(log_mean2, nrow = n, ncol = n_quad)
+    log_u_mat <- matrix(log_u, nrow = n, ncol = n_quad, byrow = TRUE)
+
+    z1 <- log_u_mat - mu1_mat
+    z2 <- log_u_mat - mu2_mat
+
+    f1 <- dnorm(z1) / u
+    f2 <- dnorm(z2) / u
+    S1 <- pnorm(z1, lower.tail = FALSE)
+    S2 <- pnorm(z2, lower.tail = FALSE)
+
+    list(
+        CIF1 = pmin(pmax(as.numeric((f1 * S2) %*% w), 0), 1),
+        CIF2 = pmin(pmax(as.numeric((f2 * S1) %*% w), 0), 1)
     )
+}
 
-    estimated_policy_value <- mean(
+calibrate_censoring_rate <- function(event_time, censor_rate) {
+    event_time <- event_time[is.finite(event_time) & event_time > 0]
+    obj <- function(lambda) mean(1 - exp(-lambda * event_time)) - censor_rate
+    upper <- 1
+    while (obj(upper) < 0 && upper < 1e6) upper <- upper * 2
+    as.numeric(uniroot(obj, interval = c(0, upper))$root)
+}
 
-        ifelse(
-            estimated_rule[valid] == 1,
-            data$TRUE_VALUE_A1[valid],
-            data$TRUE_VALUE_A0[valid]
-        ),
+# Supports both:
+#   dgm_type = "nongaussian_confounded" (asymmetric/heavy-tailed margins + t-copula + confounding)
+#   dgm_type = "gaussian_rct" (original benchmark)
+generate_data <- function(
+        sample_size = 2000,
+        p = 20,
+        rho = 0.85,
+        tau = 365,
+        censor_rate = 0.35,
+        weights = c(1.0, 2.0),
+        dgm_type = c("nongaussian_confounded", "gaussian_rct"),
+        n_quad = 80
+) {
+    dgm_type <- match.arg(dgm_type)
+    nn <- as.integer(sample_size)
+    pp <- as.integer(p)
 
-        na.rm = TRUE
+    Sigma <- make_sigma(p = pp, rho = rho)
+    L <- chol(Sigma)
+    Z_latent <- matrix(rnorm(nn * pp), nrow = nn, ncol = pp) %*% L
 
-    )
-
-    optimal_policy_value <- mean(
-        data$TRUE_OPTIMAL_VALUE[valid],
-        na.rm = TRUE
-    )
-
-    regret <- (
-        optimal_policy_value -
-        estimated_policy_value
-    )
-
-    denominator <- abs(
-        optimal_policy_value
-    )
-
-    relative_value_loss <- if (
-        is.finite(denominator) &&
-        denominator > 1e-8
-    ) {
-
-        regret / denominator
-
+    if (dgm_type == "nongaussian_confounded") {
+        # Student-t copula (df = 4) induces symmetric tail dependence, plus
+        # skewed/heavy-tailed marginal transformations so raw X differs from
+        # copula-transformed PIT scores.
+        chi_scale <- sqrt(4 / rchisq(nn, df = 4))
+        U_cop <- pt(Z_latent * chi_scale, df = 4)
+        X_mat <- matrix(0, nrow = nn, ncol = pp)
+        for (j in seq_len(pp)) {
+            if (j %% 3 == 1) {
+                # Right-skewed lognormal marginal standardized
+                X_mat[, j] <- as.numeric(scale(qlnorm(U_cop[, j], meanlog = 0, sdlog = 0.65)))
+            } else if (j %% 3 == 2) {
+                # Heavy-tailed t_4 marginal standardized
+                X_mat[, j] <- as.numeric(scale(qt(U_cop[, j], df = 4)))
+            } else {
+                # Standard normal marginal
+                X_mat[, j] <- qnorm(U_cop[, j])
+            }
+        }
+        # True latent Gaussian scores drive nonlinear treatment heterogeneity
+        Z_true <- qnorm(U_cop)
+        # Observational treatment assignment with covariate confounding
+        ps_logit <- 0.45 * Z_true[, 1] - 0.40 * Z_true[, 2] + 0.30 * Z_true[, 3] * Z_true[, 4]
+        e_x <- plogis(ps_logit)
+        A <- rbinom(nn, size = 1, prob = e_x)
     } else {
-
-        NA_real_
-
+        X_mat <- Z_latent
+        Z_true <- Z_latent
+        e_x <- rep(0.50, nn)
+        A <- rbinom(nn, size = 1, prob = 0.50)
     }
 
-    true_treatment1_rate <- mean(
-        true_rule[valid] == 1
-    )
+    colnames(X_mat) <- paste0("X", seq_len(pp))
+    X <- as.data.frame(X_mat)
 
-    true_cate_sd <- sd(
-        true_cate[valid]
-    )
+    # Heterogeneous treatment effects defined on latent copula scale
+    tau1 <- 0.90 * Z_true[, 1] - 0.75 * Z_true[, 2] + 0.45 * Z_true[, 3] * Z_true[, 4] + 0.35 * sin(Z_true[, 5])
+    tau1 <- 0.65 * (tau1 - mean(tau1)) / max(sd(tau1), 1e-8)
 
-    estimated_cate_sd <- sd(
-        est_cate[valid]
-    )
+    tau2 <- -0.55 * Z_true[, 1] + 0.40 * Z_true[, 2] + 0.30 * Z_true[, 5] - 0.25 * Z_true[, 6] * Z_true[, 7]
+    tau2 <- 0.50 * (tau2 - mean(tau2)) / max(sd(tau2), 1e-8)
 
-    cate_sign_agreement <- mean(
-        sign(est_cate[valid]) ==
-            sign(true_cate[valid])
-    )
+    mu0 <- as.numeric(scale(
+        0.25 * Z_true[, 1] - 0.20 * Z_true[, 2] + 0.15 * Z_true[, 3] +
+        0.10 * Z_true[, 4]^2 - 0.10 * Z_true[, 5]
+    ))
+
+    logT1_mean_A0 <- log(tau) - 0.55 + 0.25 * mu0
+    logT1_mean_A1 <- logT1_mean_A0 - 0.70 * tau1
+    logT2_mean_A0 <- log(1.25 * tau) - 0.45 + 0.20 * mu0
+    logT2_mean_A1 <- logT2_mean_A0 - 0.60 * tau2
+
+    logT1_mean <- ifelse(A == 1L, logT1_mean_A1, logT1_mean_A0)
+    logT2_mean <- ifelse(A == 1L, logT2_mean_A1, logT2_mean_A0)
+
+    T1 <- exp(logT1_mean + rnorm(nn))
+    T2 <- exp(logT2_mean + rnorm(nn))
+    event_time <- pmin(T1, T2)
+    cause_true <- ifelse(T1 <= T2, 1L, 2L)
+
+    censor_lambda <- calibrate_censoring_rate(event_time, censor_rate)
+    C <- rexp(nn, rate = censor_lambda)
+    time_obs <- pmin(event_time, C)
+    status <- as.integer(event_time <= C)
+    cause_obs <- ifelse(status == 1L, cause_true, 0L)
+
+    true_cif_A0 <- true_competing_risk_cif(logT1_mean_A0, logT2_mean_A0, tau, n_quad)
+    true_cif_A1 <- true_competing_risk_cif(logT1_mean_A1, logT2_mean_A1, tau, n_quad)
+
+    TRUE_VALUE_A0 <- -(weights[1] * true_cif_A0$CIF1 + weights[2] * true_cif_A0$CIF2)
+    TRUE_VALUE_A1 <- -(weights[1] * true_cif_A1$CIF1 + weights[2] * true_cif_A1$CIF2)
+    TRUE_CONTRAST <- TRUE_VALUE_A1 - TRUE_VALUE_A0
+    TRUE_RULE <- ifelse(TRUE_CONTRAST > 0, 1L, 0L)
+    TRUE_OPTIMAL_VALUE <- pmax(TRUE_VALUE_A0, TRUE_VALUE_A1)
 
     data.frame(
-
-        ATE = estimated_ate,
-
-        True_ATE = true_ate,
-
-        ATE_Bias = ate_bias,
-
-        ATE_Squared_Error =
-            ate_squared_error,
-
-        Individual_Bias =
-            individual_bias,
-
-        PEHE_RMSE =
-            pehe,
-
-        True_CATE_SD =
-            true_cate_sd,
-
-        Estimated_CATE_SD =
-            estimated_cate_sd,
-
-        CATE_Sign_Agreement =
-            cate_sign_agreement,
-
-        Policy_Value =
-            estimated_policy_value,
-
-        Optimal_Policy_Value =
-            optimal_policy_value,
-
-        Regret =
-            regret,
-
-        Relative_Value_Loss =
-            relative_value_loss,
-
-        Rule_Accuracy =
-            rule_accuracy,
-
-        Sensitivity =
-            sensitivity,
-
-        Specificity =
-            specificity,
-
-        False_Positive_Rate =
-            false_positive_rate,
-
-        False_Negative_Rate =
-            false_negative_rate,
-
-        Treatment1_Rate =
-            treatment1_rate,
-
-        True_Treatment1_Rate =
-            true_treatment1_rate,
-
-        Valid_N =
-            n_valid,
-
+        id = seq_len(nn),
+        time = as.numeric(time_obs),
+        status = status,
+        cause = cause_obs,
+        treatment = A,
+        propensity = e_x,
+        X,
+        TRUE_VALUE_A0 = TRUE_VALUE_A0,
+        TRUE_VALUE_A1 = TRUE_VALUE_A1,
+        TRUE_CONTRAST = TRUE_CONTRAST,
+        TRUE_RULE = TRUE_RULE,
+        TRUE_OPTIMAL_VALUE = TRUE_OPTIMAL_VALUE,
         stringsAsFactors = FALSE
-
     )
-
 }
 
+evaluate_sim_fit <- function(fit, eval_data) {
+    if (is.null(fit) || !isTRUE(fit$success)) return(NULL)
+    valid <- fit$Valid & is.finite(fit$Estimated_CATE) & is.finite(eval_data$TRUE_CONTRAST)
+    if (sum(valid) < 0.50 * nrow(eval_data)) return(NULL)
 
-################################################################################
-# 17. SINGLE DATA-SET TEST
-################################################################################
+    est_cate <- fit$Estimated_CATE[valid]
+    true_cate <- eval_data$TRUE_CONTRAST[valid]
+    est_rule <- fit$Estimated_Rule[valid]
+    true_rule <- eval_data$TRUE_RULE[valid]
 
-cat("\n")
-cat("============================================================\n")
-cat("SINGLE DATA-SET TEST\n")
-cat("============================================================\n")
+    ate_bias <- mean(est_cate) - mean(true_cate)
+    pehe_rmse <- sqrt(mean((est_cate - true_cate)^2))
 
-test_data <- generate_data(
-    sample_size = N,
-    p = P,
-    rho = RHO,
-    tau = TAU,
-    censor_rate = CENSOR_RATE
-)
+    TP <- sum(est_rule == 1 & true_rule == 1)
+    TN <- sum(est_rule == 0 & true_rule == 0)
+    FP <- sum(est_rule == 1 & true_rule == 0)
+    FN <- sum(est_rule == 0 & true_rule == 1)
 
-cat(
-    "N =",
-    nrow(test_data),
-    "\n"
-)
+    est_val <- mean(ifelse(est_rule == 1, eval_data$TRUE_VALUE_A1[valid], eval_data$TRUE_VALUE_A0[valid]))
+    opt_val <- mean(eval_data$TRUE_OPTIMAL_VALUE[valid])
 
-cat(
-    "P =",
-    P,
-    "\n"
-)
-
-cat(
-    "rho =",
-    RHO,
-    "\n"
-)
-
-cat(
-    "Censoring =",
-    round(
-        mean(test_data$status == 0),
-        4
-    ),
-    "\n"
-)
-
-cat(
-    "Max observed time =",
-    round(
-        max(test_data$time),
-        2
-    ),
-    "\n"
-)
-
-
-################################################################################
-# 18. DIRECT VINE DIAGNOSTIC
-################################################################################
-
-cat("\n")
-cat("============================================================\n")
-cat("R-VINE DIAGNOSTIC\n")
-cat("============================================================\n")
-
-vine_test <- fit_rvine(
-    test_data,
-    p = P,
-    verbose = TRUE
-)
-
-if (
-    is.null(vine_test)
-) {
-
-    stop(
-        paste0(
-            "\n",
-            "FATAL ERROR: R-vine fitting failed.\n"
-        )
+    data.frame(
+        ATE_Bias = ate_bias,
+        PEHE_RMSE = pehe_rmse,
+        True_CATE_SD = sd(true_cate),
+        Estimated_CATE_SD = sd(est_cate),
+        CATE_Sign_Agreement = mean(sign(est_cate) == sign(true_cate)),
+        Policy_Value = est_val,
+        Optimal_Policy_Value = opt_val,
+        Regret = opt_val - est_val,
+        Rule_Accuracy = mean(est_rule == true_rule),
+        Sensitivity = if (TP + FN > 0) TP / (TP + FN) else NA_real_,
+        Specificity = if (TN + FP > 0) TN / (TN + FP) else NA_real_,
+        Treatment1_Rate = mean(est_rule == 1),
+        True_Treatment1_Rate = mean(true_rule == 1),
+        Valid_N = sum(valid),
+        stringsAsFactors = FALSE
     )
-
 }
 
-cat(
-    "\nR-vine successfully fitted.\n"
-)
-
-cat(
-    "Number of variables:",
-    P,
-    "\n"
-)
-
-cat(
-    "Number of observations:",
-    nrow(vine_test$U),
-    "\n"
-)
-
-cat("\nR-vine structure:\n")
-
-print(
-    vine_test$model$Matrix
-)
-
-cat("\nR-vine family matrix:\n")
-
-print(
-    vine_test$model$family
-)
-
-
-################################################################################
-# 19. FIT COPULA
-################################################################################
-
-cat("\n")
-cat("============================================================\n")
-cat("FITTING VINE COPULA MODEL\n")
-cat("============================================================\n")
-
-test_copula <- fit_method(
-    test_data,
-    method = "Copula",
-    tau = TAU,
-    weights = WEIGHTS,
-    verbose = TRUE
-)
-
-if (
-    is.null(test_copula)
+# Paired comparison summary across replications (addresses Minor Comment #5)
+summarize_paired_differences <- function(
+        sim_results,
+        method_a = "Vine-Copula",
+        method_b = "No-Copula",
+        metrics = c("PEHE_RMSE", "Regret", "Rule_Accuracy", "CATE_Sign_Agreement", "Estimated_CATE_SD")
 ) {
-
-    cat(
-        "Vine Copula model FAILED.\n"
-    )
-
-} else {
-
-    cat(
-        "Vine Copula model PASSED.\n"
-    )
-
-    cat(
-        "Number of CSC covariates:",
-        length(test_copula$covariates),
-        "\n"
-    )
-
-}
-
-
-################################################################################
-# 20. FIT NO-COPULA
-################################################################################
-
-cat("\n")
-cat("============================================================\n")
-cat("FITTING NO-COPULA MODEL\n")
-cat("============================================================\n")
-
-test_raw <- fit_method(
-    test_data,
-    method = "No-Copula",
-    tau = TAU,
-    weights = WEIGHTS,
-    verbose = TRUE
-)
-
-if (
-    is.null(test_raw)
-) {
-
-    cat(
-        "No-Copula model FAILED.\n"
-    )
-
-} else {
-
-    cat(
-        "No-Copula model PASSED.\n"
-    )
-
-}
-
-
-################################################################################
-# 21. EVALUATE SINGLE DATASET
-################################################################################
-
-test_eval_copula <- evaluate_method(
-    test_copula,
-    test_data
-)
-
-test_eval_raw <- evaluate_method(
-    test_raw,
-    test_data
-)
-
-single_test_results <- list()
-
-if (
-    !is.null(test_eval_copula)
-) {
-
-    single_test_results[[length(single_test_results) + 1]] <-
-
-        cbind(
-            Method = "Vine-Copula",
-            Replication = 0L,
-            test_eval_copula
-        )
-
-}
-
-if (
-    !is.null(test_eval_raw)
-) {
-
-    single_test_results[[length(single_test_results) + 1]] <-
-
-        cbind(
-            Method = "No-Copula",
-            Replication = 0L,
-            test_eval_raw
-        )
-
-}
-
-if (
-    length(single_test_results) > 0
-) {
-
-    single_test_results <-
-        bind_rows(
-            single_test_results
-        )
-
-    cat("\n")
-    cat("Single-data-set results:\n")
-
-    print(
-        single_test_results,
-        row.names = FALSE
-    )
-
-}
-
-
-################################################################################
-# 22. REQUIRE BOTH METHODS
-################################################################################
-
-if (
-    is.null(test_eval_copula) ||
-    is.null(test_eval_raw)
-) {
-
-    saveRDS(
-
-        list(
-            data = test_data,
-            vine = vine_test,
-            copula_fit = test_copula,
-            nocopula_fit = test_raw,
-            copula_eval = test_eval_copula,
-            nocopula_eval = test_eval_raw
-        ),
-
-        "high_correlation_vine_single_test_diagnostic.rds"
-
-    )
-
-    stop(
-        paste0(
-            "\n",
-            "============================================================\n",
-            "FATAL ERROR: BOTH METHODS MUST PASS\n",
-            "============================================================\n\n",
-            "Vine-Copula successful: ",
-            !is.null(test_eval_copula),
-            "\n",
-            "No-Copula successful: ",
-            !is.null(test_eval_raw),
-            "\n\n",
-            "Diagnostic object saved as:\n",
-            "high_correlation_vine_single_test_diagnostic.rds\n"
-        )
-    )
-
-}
-
-
-################################################################################
-# 23. MONTE CARLO SIMULATION
-################################################################################
-
-cat("\n")
-cat("============================================================\n")
-cat("MONTE CARLO SIMULATION\n")
-cat("============================================================\n")
-
-simulation_results_list <- vector(
-    "list",
-    N_REP
-)
-
-failure_log <- data.frame(
-
-    Replication = integer(0),
-
-    Copula_Failed = logical(0),
-
-    NoCopula_Failed = logical(0),
-
-    Max_Observed_Time = numeric(0),
-
-    Censoring_Proportion = numeric(0),
-
-    True_Treatment1_Rate = numeric(0),
-
-    True_Contrast_Mean = numeric(0),
-
-    True_Contrast_SD = numeric(0),
-
-    Copula_Valid_N = integer(0),
-
-    NoCopula_Valid_N = integer(0),
-
-    stringsAsFactors = FALSE
-
-)
-
-
-################################################################################
-# 24. MONTE CARLO LOOP
-################################################################################
-
-for (
-    r in seq_len(N_REP)
-) {
-
-    cat(
-        "\nReplication",
-        r,
-        "of",
-        N_REP,
-        "\n"
-    )
-
-    set.seed(
-        SEED_BASE + r
-    )
-
-    ##########################################################################
-    # Generate
-    ##########################################################################
-
-    sim_data <- tryCatch(
-
-        generate_data(
-            sample_size = N,
-            p = P,
-            rho = RHO,
-            tau = TAU,
-            censor_rate = CENSOR_RATE
-        ),
-
-        error = function(e) {
-
-            cat(
-                "Data generation failed:",
-                conditionMessage(e),
-                "\n"
-            )
-
-            NULL
-
+    df_a <- sim_results %>% filter(Method == method_a)
+    df_b <- sim_results %>% filter(Method == method_b)
+    common_reps <- intersect(df_a$Replication, df_b$Replication)
+
+    df_a <- df_a %>% filter(Replication %in% common_reps) %>% arrange(Replication)
+    df_b <- df_b %>% filter(Replication %in% common_reps) %>% arrange(Replication)
+
+    bind_rows(lapply(metrics, function(m) {
+        diff_vec <- df_a[[m]] - df_b[[m]]
+        diff_vec <- diff_vec[is.finite(diff_vec)]
+        n <- length(diff_vec)
+        mn_a <- mean(df_a[[m]], na.rm = TRUE)
+        mn_b <- mean(df_b[[m]], na.rm = TRUE)
+        mn_d <- mean(diff_vec)
+        se_d <- if (n >= 2) sd(diff_vec) / sqrt(n) else NA_real_
+        pval <- if (n >= 2 && is.finite(se_d) && se_d > 0) {
+            2 * pt(-abs(mn_d / se_d), df = n - 1)
+        } else {
+            NA_real_
         }
-
-    )
-
-    if (
-        is.null(sim_data)
-    ) {
-
-        failure_log <- rbind(
-
-            failure_log,
-
-            data.frame(
-
-                Replication = r,
-
-                Copula_Failed = TRUE,
-
-                NoCopula_Failed = TRUE,
-
-                Max_Observed_Time = NA_real_,
-
-                Censoring_Proportion = NA_real_,
-
-                True_Treatment1_Rate = NA_real_,
-
-                True_Contrast_Mean = NA_real_,
-
-                True_Contrast_SD = NA_real_,
-
-                Copula_Valid_N = 0L,
-
-                NoCopula_Valid_N = 0L
-
-            )
-
-        )
-
-        next
-
-    }
-
-    ##########################################################################
-    # Diagnostics
-    ##########################################################################
-
-    max_time <- max(
-        sim_data$time,
-        na.rm = TRUE
-    )
-
-    censor_prop <- mean(
-        sim_data$status == 0,
-        na.rm = TRUE
-    )
-
-    true_treat1_rate <- mean(
-        sim_data$TRUE_RULE == 1,
-        na.rm = TRUE
-    )
-
-    true_contrast_mean <- mean(
-        sim_data$TRUE_CONTRAST,
-        na.rm = TRUE
-    )
-
-    true_contrast_sd <- sd(
-        sim_data$TRUE_CONTRAST,
-        na.rm = TRUE
-    )
-
-    cat(
-        "Max time:",
-        round(max_time, 2),
-        "\n"
-    )
-
-    cat(
-        "Censoring:",
-        round(censor_prop, 3),
-        "\n"
-    )
-
-    cat(
-        "True treatment-1 rate:",
-        round(true_treat1_rate, 3),
-        "\n"
-    )
-
-    ##########################################################################
-    # TAU
-    ##########################################################################
-
-    if (
-        max_time < TAU
-    ) {
-
-        failure_log <- rbind(
-
-            failure_log,
-
-            data.frame(
-
-                Replication = r,
-
-                Copula_Failed = TRUE,
-
-                NoCopula_Failed = TRUE,
-
-                Max_Observed_Time = max_time,
-
-                Censoring_Proportion = censor_prop,
-
-                True_Treatment1_Rate =
-                    true_treat1_rate,
-
-                True_Contrast_Mean =
-                    true_contrast_mean,
-
-                True_Contrast_SD =
-                    true_contrast_sd,
-
-                Copula_Valid_N = 0L,
-
-                NoCopula_Valid_N = 0L
-
-            )
-
-        )
-
-        next
-
-    }
-
-    ##########################################################################
-    # VINE COPULA
-    ##########################################################################
-
-    fit_cop <- tryCatch(
-
-        fit_method(
-            sim_data,
-            method = "Copula",
-            tau = TAU,
-            weights = WEIGHTS,
-            verbose = FALSE
-        ),
-
-        error = function(e) {
-
-            cat(
-                "Vine-Copula failed:",
-                conditionMessage(e),
-                "\n"
-            )
-
-            NULL
-
-        }
-
-    )
-
-    ##########################################################################
-    # NO COPULA
-    ##########################################################################
-
-    fit_raw <- tryCatch(
-
-        fit_method(
-            sim_data,
-            method = "No-Copula",
-            tau = TAU,
-            weights = WEIGHTS,
-            verbose = FALSE
-        ),
-
-        error = function(e) {
-
-            cat(
-                "No-Copula failed:",
-                conditionMessage(e),
-                "\n"
-            )
-
-            NULL
-
-        }
-
-    )
-
-    ##########################################################################
-    # EVALUATION
-    ##########################################################################
-
-    eval_cop <- evaluate_method(
-        fit_cop,
-        sim_data
-    )
-
-    eval_raw <- evaluate_method(
-        fit_raw,
-        sim_data
-    )
-
-    ##########################################################################
-    # FAILURE LOG
-    ##########################################################################
-
-    cop_failed <- is.null(
-        eval_cop
-    )
-
-    raw_failed <- is.null(
-        eval_raw
-    )
-
-    cop_valid_n <- if (
-        !is.null(eval_cop)
-    ) {
-
-        eval_cop$Valid_N
-
-    } else {
-
-        0L
-
-    }
-
-    raw_valid_n <- if (
-        !is.null(eval_raw)
-    ) {
-
-        eval_raw$Valid_N
-
-    } else {
-
-        0L
-
-    }
-
-    failure_log <- rbind(
-
-        failure_log,
-
         data.frame(
-
-            Replication = r,
-
-            Copula_Failed = cop_failed,
-
-            NoCopula_Failed = raw_failed,
-
-            Max_Observed_Time = max_time,
-
-            Censoring_Proportion = censor_prop,
-
-            True_Treatment1_Rate =
-                true_treat1_rate,
-
-            True_Contrast_Mean =
-                true_contrast_mean,
-
-            True_Contrast_SD =
-                true_contrast_sd,
-
-            Copula_Valid_N =
-                cop_valid_n,
-
-            NoCopula_Valid_N =
-                raw_valid_n
-
+            Metric = m,
+            Paired_Replications = n,
+            Mean_A = mn_a,
+            Mean_B = mn_b,
+            Paired_Diff_A_minus_B = mn_d,
+            Paired_SE = se_d,
+            Lower95_Paired_Diff = mn_d - 1.96 * se_d,
+            Upper95_Paired_Diff = mn_d + 1.96 * se_d,
+            Paired_t_pvalue = pval,
+            stringsAsFactors = FALSE
         )
-
-    )
-
-    ##########################################################################
-    # STORE
-    ##########################################################################
-
-    temp <- list()
-
-    if (
-        !is.null(eval_cop)
-    ) {
-
-        temp[[length(temp) + 1]] <-
-
-            cbind(
-                Method = "Vine-Copula",
-                Replication = r,
-                eval_cop
-            )
-
-    }
-
-    if (
-        !is.null(eval_raw)
-    ) {
-
-        temp[[length(temp) + 1]] <-
-
-            cbind(
-                Method = "No-Copula",
-                Replication = r,
-                eval_raw
-            )
-
-    }
-
-    if (
-        length(temp) > 0
-    ) {
-
-        simulation_results_list[[r]] <-
-
-            bind_rows(
-                temp
-            )
-
-    }
-
+    }))
 }
 
-
-################################################################################
-# 25. COMBINE RESULTS
-################################################################################
-
-simulation_results <- bind_rows(
-    simulation_results_list
-)
-
-
-################################################################################
-# 26. SAVE FAILURE LOG
-################################################################################
-
-write.csv(
-    failure_log,
-    "high_correlation_vine_failure_log.csv",
-    row.names = FALSE
-)
-
-
-################################################################################
-# 27. FATAL CHECK
-################################################################################
-
-if (
-    nrow(simulation_results) == 0
+run_simulation_study <- function(
+        n_train = 2500,
+        n_test = 2500,
+        p = 20,
+        n_rep = 50,
+        rho = 0.85,
+        tau = 365,
+        censor_rate = 0.35,
+        weights = c(1.0, 2.0),
+        dgm_type = "nongaussian_confounded",
+        tau_threshold = 0.15,
+        max_interactions = 10,
+        seed_base = 20260826
 ) {
-
-    stop(
-        paste0(
-            "\n",
-            "============================================================\n",
-            "FATAL ERROR: NO SUCCESSFUL SIMULATION RESULTS\n",
-            "============================================================\n\n",
-            "See:\n",
-            "high_correlation_vine_failure_log.csv\n"
-        )
-    )
-
-}
-
-
-################################################################################
-# 28. STANDARDIZE
-################################################################################
-
-simulation_results$Replication <-
-    as.integer(
-        simulation_results$Replication
-    )
-
-simulation_results$Method <-
-    as.character(
-        simulation_results$Method
-    )
-
-numeric_columns <- setdiff(
-
-    names(simulation_results),
-
-    c(
-        "Method",
-        "Replication"
-    )
-
-)
-
-simulation_results[
-    numeric_columns
-] <- lapply(
-
-    simulation_results[
-        numeric_columns
-    ],
-
-    function(x) {
-
-        suppressWarnings(
-            as.numeric(x)
-        )
-
-    }
-
-)
-
-
-################################################################################
-# 29. SUMMARY FUNCTION
-################################################################################
-
-summarize_metric <- function(
-        data,
-        metric_name
-) {
-
-    if (
-        !metric_name %in%
-        names(data)
-    ) {
-
-        return(
-            data.frame(
-                Metric = metric_name,
-                Method = character(0),
-                N_Replications = integer(0),
-                Mean = numeric(0),
-                SD = numeric(0),
-                MCSE = numeric(0),
-                Lower95 = numeric(0),
-                Upper95 = numeric(0)
-            )
-        )
-
-    }
-
-    method_values <- split(
-        data[[metric_name]],
-        data$Method
-    )
-
-    result_list <- lapply(
-
-        names(method_values),
-
-        function(m) {
-
-            x <- method_values[[m]]
-
-            x <- x[
-                is.finite(x)
-            ]
-
-            n <- length(x)
-
-            mn <- if (
-                n > 0
-            ) {
-
-                mean(x)
-
-            } else {
-
-                NA_real_
-
-            }
-
-            s <- if (
-                n >= 2
-            ) {
-
-                sd(x)
-
-            } else {
-
-                NA_real_
-
-            }
-
-            mcse <- if (
-                is.finite(s) &&
-                n > 0
-            ) {
-
-                s / sqrt(n)
-
-            } else {
-
-                NA_real_
-
-            }
-
-            lower <- if (
-                is.finite(mcse)
-            ) {
-
-                mn - 1.96 * mcse
-
-            } else {
-
-                NA_real_
-
-            }
-
-            upper <- if (
-                is.finite(mcse)
-            ) {
-
-                mn + 1.96 * mcse
-
-            } else {
-
-                NA_real_
-
-            }
-
-            data.frame(
-
-                Metric = metric_name,
-
-                Method = m,
-
-                N_Replications = n,
-
-                Mean = mn,
-
-                SD = s,
-
-                MCSE = mcse,
-
-                Lower95 = lower,
-
-                Upper95 = upper,
-
-                stringsAsFactors = FALSE
-
-            )
-
+    cat("\n============================================================\n")
+    cat("MONTE CARLO SIMULATION (", dgm_type, ")\n", sep = "")
+    cat("============================================================\n")
+
+    covars <- paste0("X", seq_len(p))
+    methods_to_run <- c("Vine-Copula", "No-Copula", "IPCW-Baseline")
+    results_list <- vector("list", n_rep)
+    drop_counts <- setNames(rep(0L, length(methods_to_run)), methods_to_run)
+
+    for (r in seq_len(n_rep)) {
+        set.seed(seed_base + r)
+        train_dat <- generate_data(n_train, p, rho, tau, censor_rate, weights, dgm_type)
+        test_dat  <- generate_data(n_test,  p, rho, tau, censor_rate, weights, dgm_type)
+
+        if (max(train_dat$time) < tau) {
+            drop_counts <- drop_counts + 1L
+            next
         }
 
-    )
-
-    bind_rows(
-        result_list
-    )
-
-}
-
-
-################################################################################
-# 30. METRICS
-################################################################################
-
-metrics <- c(
-
-    "ATE_Bias",
-
-    "ATE_Squared_Error",
-
-    "Individual_Bias",
-
-    "PEHE_RMSE",
-
-    "True_CATE_SD",
-
-    "Estimated_CATE_SD",
-
-    "CATE_Sign_Agreement",
-
-    "Policy_Value",
-
-    "Optimal_Policy_Value",
-
-    "Regret",
-
-    "Relative_Value_Loss",
-
-    "Rule_Accuracy",
-
-    "Sensitivity",
-
-    "Specificity",
-
-    "False_Positive_Rate",
-
-    "False_Negative_Rate",
-
-    "Treatment1_Rate",
-
-    "True_Treatment1_Rate"
-
-)
-
-
-################################################################################
-# 31. SUMMARY
-################################################################################
-
-summary_all <- bind_rows(
-
-    lapply(
-
-        metrics,
-
-        function(m) {
-
-            summarize_metric(
-                simulation_results,
-                m
+        rep_rows <- list()
+        for (m in methods_to_run) {
+            fit_m <- tryCatch(
+                fit_and_predict_method(
+                    train_data = train_dat,
+                    eval_data = test_dat,
+                    method = m,
+                    covariate_names = covars,
+                    tau = tau,
+                    weights = weights,
+                    tau_threshold = tau_threshold,
+                    max_interactions = max_interactions,
+                    randomized = (dgm_type == "gaussian_rct"),
+                    verbose = FALSE
+                ),
+                error = function(e) NULL
             )
-
+            eval_m <- evaluate_sim_fit(fit_m, test_dat)
+            if (is.null(eval_m)) {
+                drop_counts[m] <- drop_counts[m] + 1L
+            } else {
+                rep_rows[[length(rep_rows) + 1]] <- cbind(
+                    Method = m,
+                    Replication = r,
+                    eval_m
+                )
+            }
         }
-
-    )
-
-)
-
-
-################################################################################
-# 32. PRINT SUMMARY
-################################################################################
-
-cat("\n")
-cat("============================================================\n")
-cat("MONTE CARLO SUMMARY\n")
-cat("============================================================\n")
-
-print(
-    summary_all,
-    row.names = FALSE
-)
-
-
-################################################################################
-# 33. SAVE RESULTS
-################################################################################
-
-write.csv(
-    simulation_results,
-    "high_correlation_vine_copula_vs_nocopula_results.csv",
-    row.names = FALSE
-)
-
-write.csv(
-    summary_all,
-    "high_correlation_vine_copula_vs_nocopula_summary.csv",
-    row.names = FALSE
-)
-
-
-################################################################################
-# 34. POLICY SUMMARY
-################################################################################
-
-policy_summary <- summary_all[
-
-    summary_all$Metric %in%
-
-        c(
-            "Policy_Value",
-            "Optimal_Policy_Value",
-            "Regret",
-            "Relative_Value_Loss",
-            "Rule_Accuracy",
-            "CATE_Sign_Agreement"
-        ),
-
-    ,
-    drop = FALSE
-
-]
-
-cat("\n")
-cat("============================================================\n")
-cat("POLICY PERFORMANCE\n")
-cat("============================================================\n")
-
-print(
-    policy_summary,
-    row.names = FALSE
-)
-
-write.csv(
-    policy_summary,
-    "high_correlation_vine_policy_summary.csv",
-    row.names = FALSE
-)
-
-
-################################################################################
-# 35. ESTIMATION SUMMARY
-################################################################################
-
-estimation_summary <- summary_all[
-
-    summary_all$Metric %in%
-
-        c(
-            "ATE_Bias",
-            "ATE_Squared_Error",
-            "Individual_Bias",
-            "PEHE_RMSE",
-            "True_CATE_SD",
-            "Estimated_CATE_SD"
-        ),
-
-    ,
-    drop = FALSE
-
-]
-
-cat("\n")
-cat("============================================================\n")
-cat("ESTIMATION PERFORMANCE\n")
-cat("============================================================\n")
-
-print(
-    estimation_summary,
-    row.names = FALSE
-)
-
-write.csv(
-    estimation_summary,
-    "high_correlation_vine_estimation_summary.csv",
-    row.names = FALSE
-)
-
-
-################################################################################
-# 36. CLASSIFICATION SUMMARY
-################################################################################
-
-classification_summary <- summary_all[
-
-    summary_all$Metric %in%
-
-        c(
-            "Rule_Accuracy",
-            "Sensitivity",
-            "Specificity",
-            "False_Positive_Rate",
-            "False_Negative_Rate",
-            "Treatment1_Rate",
-            "True_Treatment1_Rate"
-        ),
-
-    ,
-    drop = FALSE
-
-]
-
-cat("\n")
-cat("============================================================\n")
-cat("TREATMENT RULE PERFORMANCE\n")
-cat("============================================================\n")
-
-print(
-    classification_summary,
-    row.names = FALSE
-)
-
-write.csv(
-    classification_summary,
-    "high_correlation_vine_rule_summary.csv",
-    row.names = FALSE
-)
-
-
-################################################################################
-# 37. PLOT REGRET
-################################################################################
-
-plot_regret_data <- simulation_results[
-
-    is.finite(
-        simulation_results$Regret
-    ),
-
-    ,
-    drop = FALSE
-
-]
-
-if (
-    nrow(plot_regret_data) > 0
-) {
-
-    p_regret <- ggplot(
-
-        plot_regret_data,
-
-        aes(
-            x = Method,
-            y = Regret
-        )
-
-    ) +
-
-        geom_boxplot() +
-
-        theme_minimal() +
-
-        labs(
-
-            title =
-                "Policy Regret: Vine-Copula vs No-Copula",
-
-            x =
-                "Method",
-
-            y =
-                "Regret"
-
-        )
-
-    print(
-        p_regret
-    )
-
-    ggsave(
-        "high_correlation_vine_regret.png",
-        p_regret,
-        width = 7,
-        height = 5,
-        dpi = 300
-    )
-
-}
-
-
-################################################################################
-# 38. PLOT PEHE
-################################################################################
-
-plot_pehe_data <- simulation_results[
-
-    is.finite(
-        simulation_results$PEHE_RMSE
-    ),
-
-    ,
-    drop = FALSE
-
-]
-
-if (
-    nrow(plot_pehe_data) > 0
-) {
-
-    p_pehe <- ggplot(
-
-        plot_pehe_data,
-
-        aes(
-            x = Method,
-            y = PEHE_RMSE
-        )
-
-    ) +
-
-        geom_boxplot() +
-
-        theme_minimal() +
-
-        labs(
-
-            title =
-                "CATE Estimation Error",
-
-            x =
-                "Method",
-
-            y =
-                "PEHE"
-
-        )
-
-    print(
-        p_pehe
-    )
-
-    ggsave(
-        "high_correlation_vine_PEHE.png",
-        p_pehe,
-        width = 7,
-        height = 5,
-        dpi = 300
-    )
-
-}
-
-
-################################################################################
-# 39. PLOT RULE ACCURACY
-################################################################################
-
-plot_accuracy_data <- simulation_results[
-
-    is.finite(
-        simulation_results$Rule_Accuracy
-    ),
-
-    ,
-    drop = FALSE
-
-]
-
-if (
-    nrow(plot_accuracy_data) > 0
-) {
-
-    p_accuracy <- ggplot(
-
-        plot_accuracy_data,
-
-        aes(
-            x = Method,
-            y = Rule_Accuracy
-        )
-
-    ) +
-
-        geom_boxplot() +
-
-        theme_minimal() +
-
-        labs(
-
-            title =
-                "Optimal Treatment Rule Accuracy",
-
-            x =
-                "Method",
-
-            y =
-                "Rule Accuracy"
-
-        )
-
-    print(
-        p_accuracy
-    )
-
-    ggsave(
-        "high_correlation_vine_rule_accuracy.png",
-        p_accuracy,
-        width = 7,
-        height = 5,
-        dpi = 300
-    )
-
-}
-
-
-################################################################################
-# 40. PLOT POLICY VALUE
-################################################################################
-
-plot_value_data <- simulation_results[
-
-    is.finite(
-        simulation_results$Policy_Value
-    ),
-
-    ,
-    drop = FALSE
-
-]
-
-if (
-    nrow(plot_value_data) > 0
-) {
-
-    p_value <- ggplot(
-
-        plot_value_data,
-
-        aes(
-            x = Method,
-            y = Policy_Value
-        )
-
-    ) +
-
-        geom_boxplot() +
-
-        theme_minimal() +
-
-        labs(
-
-            title =
-                "True Counterfactual Policy Value",
-
-            x =
-                "Method",
-
-            y =
-                "Policy Value"
-
-        )
-
-    print(
-        p_value
-    )
-
-    ggsave(
-        "high_correlation_vine_policy_value.png",
-        p_value,
-        width = 7,
-        height = 5,
-        dpi = 300
-    )
-
-}
-
-
-################################################################################
-# 41. CORRELATION CHECK
-################################################################################
-
-cat("\n")
-cat("============================================================\n")
-cat("HIGH-CORRELATION CHECK\n")
-cat("============================================================\n")
-
-cor_matrix <- cor(
-
-    test_data[
-        ,
-        paste0(
-            "X",
-            seq_len(P)
-        )
-    ]
-
-)
-
-print(
-    round(
-        cor_matrix,
-        3
-    )
-)
-
-
-################################################################################
-# 42. TRUE RULE CHECK
-################################################################################
-
-cat("\n")
-cat("============================================================\n")
-cat("TRUE OPTIMAL RULE CHECK\n")
-cat("============================================================\n")
-
-cat(
-    "True treatment 0:",
-    mean(
-        test_data$TRUE_RULE == 0
-    ),
-    "\n"
-)
-
-cat(
-    "True treatment 1:",
-    mean(
-        test_data$TRUE_RULE == 1
-    ),
-    "\n"
-)
-
-cat(
-    "True average contrast:",
-    mean(
-        test_data$TRUE_CONTRAST
-    ),
-    "\n"
-)
-
-cat(
-    "True contrast SD:",
-    sd(
-        test_data$TRUE_CONTRAST
-    ),
-    "\n"
-)
-
-cat(
-    "True optimal policy value:",
-    mean(
-        test_data$TRUE_OPTIMAL_VALUE
-    ),
-    "\n"
-)
-
-
-################################################################################
-# 43. FINAL DIAGNOSTICS
-################################################################################
-
-cat("\n")
-cat("============================================================\n")
-cat("FINAL SIMULATION DIAGNOSTICS\n")
-cat("============================================================\n")
-
-print(
-    table(
-        simulation_results$Method
-    )
-)
-
-cat("\nMean valid observations:\n")
-
-print(
-
-    simulation_results %>%
-
-        group_by(
-            Method
+        if (length(rep_rows) > 0) results_list[[r]] <- bind_rows(rep_rows)
+    }
+
+    sim_results <- bind_rows(results_list)
+
+    cat("\nReplication exclusions per method (out of", n_rep, "replications):\n")
+    print(drop_counts)
+
+    # Marginal summary (explicitly distinguishes Monte Carlo SE from empirical SD)
+    marginal_summary <- sim_results %>%
+        pivot_longer(
+            cols = -c(Method, Replication, Valid_N),
+            names_to = "Metric",
+            values_to = "Value"
         ) %>%
-
+        group_by(Metric, Method) %>%
         summarise(
-
-            Mean_Valid_N =
-                mean(
-                    Valid_N,
-                    na.rm = TRUE
-                ),
-
-            Minimum_Valid_N =
-                min(
-                    Valid_N,
-                    na.rm = TRUE
-                ),
-
-            Maximum_Valid_N =
-                max(
-                    Valid_N,
-                    na.rm = TRUE
-                ),
-
+            N_Rep = sum(is.finite(Value)),
+            Mean = mean(Value, na.rm = TRUE),
+            Empirical_SD = sd(Value, na.rm = TRUE),
+            MCSE = Empirical_SD / sqrt(N_Rep),
+            MC_Mean_Lower95 = Mean - 1.96 * MCSE,
+            MC_Mean_Upper95 = Mean + 1.96 * MCSE,
+            Empirical_Q025 = quantile(Value, 0.025, na.rm = TRUE),
+            Empirical_Q975 = quantile(Value, 0.975, na.rm = TRUE),
             .groups = "drop"
-
         )
 
-)
+    paired_vs_nocop <- summarize_paired_differences(sim_results, "Vine-Copula", "No-Copula")
+    paired_vs_base  <- summarize_paired_differences(sim_results, "Vine-Copula", "IPCW-Baseline")
+
+    cat("\n--- PAIRED COMPARISON: VINE-COPULA vs NO-COPULA ---\n")
+    print(paired_vs_nocop, row.names = FALSE)
+
+    cat("\n--- PAIRED COMPARISON: VINE-COPULA vs IPCW-BASELINE ---\n")
+    print(paired_vs_base, row.names = FALSE)
+
+    write.csv(sim_results, paste0("sim_", dgm_type, "_raw_results.csv"), row.names = FALSE)
+    write.csv(marginal_summary, paste0("sim_", dgm_type, "_marginal_summary.csv"), row.names = FALSE)
+    write.csv(paired_vs_nocop, paste0("sim_", dgm_type, "_paired_vs_nocopula.csv"), row.names = FALSE)
+    write.csv(paired_vs_base, paste0("sim_", dgm_type, "_paired_vs_baseline.csv"), row.names = FALSE)
+
+    invisible(list(
+        results = sim_results,
+        marginal_summary = marginal_summary,
+        paired_vs_nocop = paired_vs_nocop,
+        paired_vs_base = paired_vs_base,
+        drop_counts = drop_counts
+    ))
+}
 
 
 ################################################################################
-# 44. FINAL MESSAGE
+# 5. EXECUTE UPDATED WORKFLOWS
 ################################################################################
 
-cat("\n")
-cat("============================================================\n")
-cat("SIMULATION COMPLETED\n")
-cat("============================================================\n")
+if (interactive() || identical(Sys.getenv("RUN_FULL_PIPELINE"), "1")) {
+    # 1. PBC Real-Data Application with 5-Fold Out-of-Sample CV
+    pbc_out <- run_pbc_application(tau = 365 * 5, weights = c(1.0, 2.0), n_folds = 5)
 
-cat(
-    "Vine-Copula vs No-Copula comparison completed.\n"
-)
-
-cat(
-    "Rho =",
-    RHO,
-    "\n"
-)
-
-cat(
-    "TAU =",
-    TAU,
-    "\n"
-)
-
-cat(
-    "Requested replications =",
-    N_REP,
-    "\n"
-)
-
-cat(
-    "Successful result rows =",
-    nrow(simulation_results),
-    "\n"
-)
-
-cat(
-    "Successful Vine-Copula rows =",
-    sum(
-        simulation_results$Method ==
-            "Vine-Copula"
-    ),
-    "\n"
-)
-
-cat(
-    "Successful No-Copula rows =",
-    sum(
-        simulation_results$Method ==
-            "No-Copula"
-    ),
-    "\n"
-)
-
-cat(
-    "\nResults saved.\n"
-)
-
-cat(
-    "Failure log:\n",
-    "high_correlation_vine_failure_log.csv\n"
-)
-
-################################################################################
-# END
-################################################################################
+    # 2. Simulation under Non-Gaussian Copula Dependence + Confounding
+    sim_out <- run_simulation_study(
+        n_train = 2500,
+        n_test = 2500,
+        p = 20,
+        n_rep = 50,
+        rho = 0.85,
+        tau = 365,
+        censor_rate = 0.35,
+        dgm_type = "nongaussian_confounded"
+    )
+}

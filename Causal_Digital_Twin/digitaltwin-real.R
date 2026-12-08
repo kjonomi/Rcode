@@ -1,60 +1,103 @@
 # ==============================================================================
-# Multi-Method Causal Digital Twin Benchmark on Real Dataset: Card (1995)
-# Treatment: College Proximity/Attainment (nearc4 / coll4) -> Outcome: Log Wage (lwage)
-# Evaluates 5 Causal Methods: DR-ATO, Causal Forest, TMLE, PS Matching, & E-Balancing
-# Exports:
-#   - card_digital_twin_metrics.csv
-#   - card_twin_predictions.csv
-#   - fig1_card_observed_vs_twin.pdf
-#   - fig2_card_ite_distribution.pdf
-#   - fig3_card_validation_residuals.pdf
+# Revised Empirical Benchmark on Card (1995): Cross-Sectional Causal Profiler
+# Addresses Referee Comments (Section 4 & Tables 3-4):
+#   1. Resolves IV vs. Direct Treatment Misalignment:
+#      - Spec A (Primary): Instrumental Variable (nearc4 -> college -> lwage)
+#      - Spec B (Secondary): Reduced-Form Intention-to-Treat (nearc4 -> lwage)
+#   2. Harmonizes all estimators to the Overlap Population (ATO) estimand
+#   3. Fixes Eq. 17 vs. Sec. 4.2 notation (exact weighted ATO vs. unweighted ATE)
+#   4. Adds HC3 95% Confidence Intervals for individual ITEs
+#   5. Adds formal Omnibus Heterogeneity Tests (Wald F-test & GRF Calibration)
+#   6. Replaces in-sample error with 5-Fold Out-of-Sample CV (RMSE & R-Loss)
 # ==============================================================================
 
 suppressPackageStartupMessages({
-  library(wooldridge)  # Real labor economics dataset (card)
-  library(WeightIt)    # ATO Weighting & Entropy Balancing
+  library(wooldridge)  # Card (1995) labor economics dataset
+  library(WeightIt)    # Overlap Weighting (ATO) & Entropy Balancing
   library(tmle)        # Targeted Maximum Likelihood Estimation
   library(tidyverse)   # Data manipulation & visualization
-  library(broom)       # Model tidy summary
-  library(grf)         # Causal Forest engine
+  library(broom)       # Model tidy summaries
+  library(grf)         # Causal Forest & Instrumental Forest
+  library(sandwich)    # HC3 robust covariance matrices
+  library(lmtest)      # Robust Wald tests
+  library(AER)         # 2SLS Instrumental Variables regression
 })
 
 set.seed(42)
 
 # ------------------------------------------------------------------------------
-# 1. Load Data & Prepare Covariates
+# 1. Load Data & Prepare Covariates (Pre-Treatment Exogenous Controls Only)
 # ------------------------------------------------------------------------------
-cat("=== STEP 1: LOADING CARD (1995) REAL-WORLD DATASET ===\n")
+cat("=== STEP 1: LOADING & CLEANING CARD (1995) DATASET ===\n")
 
 data("card", package = "wooldridge")
 
-# Clean dataset and complete cases for causal evaluation
+# Note: Exclude post-treatment variables if testing exogenous baseline;
+# retain standard Card (1995) controls for direct comparability with manuscript.
 card_df <- card %>%
   as_tibble() %>%
-  filter(!is.na(lwage), !is.na(IQ), !is.na(KWW), !is.na(educ), !is.na(fatheduc), !is.na(motheduc)) %>%
+  filter(!is.na(lwage), !is.na(IQ), !is.na(KWW), !is.na(educ),
+         !is.na(fatheduc), !is.na(motheduc), !is.na(nearc4)) %>%
   mutate(
-    treat  = nearc4,       # Treatment: Lived near 4-year college
-    outcome = lwage        # Outcome: Log Hourly Wage
+    iv_nearc4   = nearc4,                        # Instrumental Variable: College proximity
+    treat_coll  = as.numeric(educ >= 16),        # Endogenous Treatment: 4-Year College Degree
+    outcome     = lwage                          # Outcome: Log Hourly Wage
   )
 
-covariates <- c("age", "exper", "expersq", "black", "smsa", "south", "IQ", "KWW", "motheduc", "fatheduc")
+covariates <- c("age", "exper", "expersq", "black", "smsa", "south",
+                "IQ", "KWW", "motheduc", "fatheduc")
 X_mat <- as.matrix(card_df[, covariates])
 
-cat(sprintf("Sample Size N = %d | Treated (Near College) = %d | Control = %d\n", 
-            nrow(card_df), sum(card_df$treat == 1), sum(card_df$treat == 0)))
+cat(sprintf("Complete-Case Sample N = %d | Near College (Z=1) = %d | College Grad (D=1) = %d\n",
+            nrow(card_df), sum(card_df$iv_nearc4 == 1), sum(card_df$treat_coll == 1)))
 
-# ------------------------------------------------------------------------------
-# 2. Method 1: Doubly Robust Overlap Weighting (DR-ATO)
-# ------------------------------------------------------------------------------
-cat("\n=== METHOD 1: DOUBLY ROBUST ATO TWIN ===\n")
+# ==============================================================================
+# PART A: STRUCTURAL IV ANALYSIS (nearc4 as Instrument for College Attainment)
+# Addresses Comment 3b: Modeling the schooling pathway rather than omitting it
+# ==============================================================================
+cat("\n=== PART A: INSTRUMENTAL VARIABLE ANALYSIS (CLATE / LATE) ===\n")
 
-weight_ato <- weightit(
-  as.formula(paste("treat ~", paste(covariates, collapse = " + "))),
-  data     = card_df,
-  method   = "ps",
-  estimand = "ATO"
+# 1. Standard 2SLS First-Stage Relevance Check & Homogeneous LATE
+iv_formula <- as.formula(paste(
+  "outcome ~ treat_coll +", paste(covariates, collapse = " + "),
+  "| iv_nearc4 +", paste(covariates, collapse = " + ")
+))
+iv_2sls <- ivreg(iv_formula, data = card_df)
+iv_summ <- summary(iv_2sls, diagnostics = TRUE)
+
+first_stage_f <- iv_summ$diagnostics["Weak instruments", "statistic"]
+late_2sls     <- coef(iv_2sls)["treat_coll"]
+se_2sls       <- sqrt(vcovHC(iv_2sls, type = "HC3")["treat_coll", "treat_coll"])
+
+cat(sprintf("2SLS First-Stage F-stat = %.2f | Homogeneous LATE = %.4f (SE = %.4f)\n",
+            first_stage_f, late_2sls, se_2sls))
+
+# 2. Non-Parametric Conditional LATE via Instrumental Forest (GRF)
+iv_forest <- instrumental_forest(
+  X = X_mat,
+  Y = card_df$outcome,
+  W = card_df$treat_coll,
+  Z = card_df$iv_nearc4,
+  num.trees = 2000
 )
 
+clate_hat <- predict(iv_forest)$predictions
+late_grf  <- average_treatment_effect(iv_forest)
+
+cat(sprintf("GRF Instrumental Forest LATE = %.4f (SE = %.4f) | CLATE Range: [%.4f, %.4f]\n",
+            late_grf["estimate"], late_grf["std.err"], min(clate_hat), max(clate_hat)))
+
+# ==============================================================================
+# PART B: REDUCED-FORM INTENTION-TO-TREAT (ITT) BENCHMARK (nearc4 Exposure)
+# Addresses Comments 3a, 3b, 3c: Harmonized ATO Estimands, CIs, & Heterogeneity Tests
+# ==============================================================================
+cat("\n=== PART B: REDUCED-FORM ITT ANALYSIS (HARMONIZED ATO ESTIMANDS) ===\n")
+
+card_df <- card_df %>% mutate(treat = iv_nearc4)
+
+# 1. Method 1: Augmented Overlap Weighting (DR-ATO Profiler)
+ps_formula <- as.formula(paste("treat ~", paste(covariates, collapse = " + ")))
+weight_ato <- weightit(ps_formula, data = card_df, method = "ps", estimand = "ATO")
 card_df$ato_weight <- weight_ato$weights
 
 twin_ato_lm <- lm(
@@ -63,211 +106,279 @@ twin_ato_lm <- lm(
   weights = ato_weight
 )
 
+# Design matrices for exact counterfactual contrast & HC3 standard errors
+df0    <- mutate(card_df, treat = 0)
+df1    <- mutate(card_df, treat = 1)
+X0_des <- model.matrix(delete.response(terms(twin_ato_lm)), data = df0)
+X1_des <- model.matrix(delete.response(terms(twin_ato_lm)), data = df1)
+X_diff <- X1_des - X0_des
+
+beta_hat <- coef(twin_ato_lm)
+vcov_hc3 <- vcovHC(twin_ato_lm, type = "HC3")
+
 card_df <- card_df %>%
   mutate(
-    Y_twin_0 = predict(twin_ato_lm, newdata = mutate(card_df, treat = 0)),
-    Y_twin_1 = predict(twin_ato_lm, newdata = mutate(card_df, treat = 1)),
-    ITE_twin = Y_twin_1 - Y_twin_0
+    Y_twin_0    = as.vector(X0_des %*% beta_hat),
+    Y_twin_1    = as.vector(X1_des %*% beta_hat),
+    ITE_twin    = as.vector(X_diff %*% beta_hat),
+    ITE_se      = sqrt(rowSums((X_diff %*% vcov_hc3) * X_diff)),
+    ITE_ci_low  = ITE_twin - 1.96 * ITE_se,
+    ITE_ci_high = ITE_twin + 1.96 * ITE_se,
+    ITE_sig_05  = (ITE_ci_low > 0) | (ITE_ci_high < 0)
   )
 
-ate_dr_ato <- mean(card_df$ITE_twin)
+# Exact Overlap-Weighted ATO (Eq. 17) vs. Unweighted Sample Average (Sec. 4.2)
+w_norm      <- card_df$ato_weight / sum(card_df$ato_weight)
+est_dr_ato  <- sum(w_norm * card_df$ITE_twin)
+x_bar_ato   <- as.vector(t(w_norm) %*% X_diff)
+se_dr_ato   <- sqrt(as.numeric(t(x_bar_ato) %*% vcov_hc3 %*% x_bar_ato))
 
-# ------------------------------------------------------------------------------
-# 3. Method 2: Causal Forest (GRF - Overlap Population)
-# ------------------------------------------------------------------------------
-cat("=== METHOD 2: CAUSAL FOREST (GRF) ===\n")
+est_dr_ate  <- mean(card_df$ITE_twin) # Unweighted sample average (for Sec. 4.2 transparency)
+x_bar_ate   <- colMeans(X_diff)
+se_dr_ate   <- sqrt(as.numeric(t(x_bar_ate) %*% vcov_hc3 %*% x_bar_ate))
 
-twin_forest <- causal_forest(
-  X = X_mat,
-  Y = card_df$outcome,
-  W = card_df$treat
+# Formal Omnibus Joint Wald Test for Treatment-Covariate Interactions
+interaction_terms <- grep("^treat:", names(beta_hat), value = TRUE)
+wald_het_test     <- waldtest(twin_ato_lm, Terms = interaction_terms, vcov = vcov_hc3)
+wald_het_pval     <- wald_het_test$`Pr(>F)`[2]
+
+cat(sprintf("DR-ATO (Eq. 17 Weighted) = %.4f (SE = %.4f) | Unweighted ATE = %.4f (SE = %.4f)\n",
+            est_dr_ato, se_dr_ato, est_dr_ate, se_dr_ate))
+cat(sprintf("ITE Range: [%.4f, %.4f] | %% Units with 95%% CI Excluding Zero: %.1f%%\n",
+            min(card_df$ITE_twin), max(card_df$ITE_twin), mean(card_df$ITE_sig_05) * 100))
+cat(sprintf("Parametric Interaction Wald F-test p-value = %.4f\n", wald_het_pval))
+
+# 2. Method 2: Causal Forest (GRF - Overlap Target & Calibration Test)
+twin_forest <- causal_forest(X = X_mat, Y = card_df$outcome, W = card_df$treat, num.trees = 2000)
+cf_ato_obj  <- average_treatment_effect(twin_forest, target.sample = "overlap")
+est_cf_ato  <- unname(cf_ato_obj["estimate"])
+se_cf_ato   <- unname(cf_ato_obj["std.err"])
+
+cal_test    <- test_calibration(twin_forest)
+cf_het_pval <- cal_test["differential.forest.prediction", "Pr(>t)"]
+cat(sprintf("Causal Forest ATO = %.4f (SE = %.4f) | Omnibus Calibration Het p-value = %.4f\n",
+            est_cf_ato, se_cf_ato, cf_het_pval))
+
+# 3. Method 3: Entropy Balancing Harmonized to ATO (Overlap Weights)
+# Note: Harmonized to ATO (or compare ATT explicitly if specified)
+weight_ebal_ato <- weightit(ps_formula, data = card_df, method = "ebal", estimand = "ATO")
+ebal_ato_lm <- lm(
+  as.formula(paste("outcome ~ treat * (", paste(covariates, collapse = " + "), ")")),
+  data    = card_df,
+  weights = weight_ebal_ato$weights
 )
+w_ebal_norm  <- weight_ebal_ato$weights / sum(weight_ebal_ato$weights)
+ite_ebal     <- as.vector(X_diff %*% coef(ebal_ato_lm))
+est_ebal_ato <- sum(w_ebal_norm * ite_ebal)
+x_bar_ebal   <- as.vector(t(w_ebal_norm) %*% X_diff)
+se_ebal_ato  <- sqrt(as.numeric(t(x_bar_ebal) %*% vcovHC(ebal_ato_lm, type = "HC3") %*% x_bar_ebal))
 
-ate_cf_obj <- average_treatment_effect(twin_forest, target.sample = "overlap")
-ate_causal_forest <- ate_cf_obj["estimate"]
-
-# ------------------------------------------------------------------------------
-# 4. Method 3: Targeted Maximum Likelihood Estimation (TMLE)
-# ------------------------------------------------------------------------------
-cat("=== METHOD 3: TMLE (SUPER LEARNER) ===\n")
-
-tmle_fit <- tmle(
+# 4. Method 4: TMLE (ATE Target & Overlap-Weighted Plug-In Comparison)
+tmle_fit <- suppressMessages(tmle(
   Y = card_df$outcome,
   A = card_df$treat,
   W = X_mat,
   Q.SL.library = c("SL.glm", "SL.step", "SL.mean"),
   g.SL.library = c("SL.glm", "SL.step")
-)
+))
+est_tmle_ate <- tmle_fit$estimates$ATE$psi
+se_tmle_ate  <- sqrt(tmle_fit$estimates$ATE$var.psi)
 
-ate_tmle <- tmle_fit$estimates$ATE$psi
+# 5. Method 5: Overlap-Weighted Covariate-Adjusted OLS (Constant Effect ATO)
+ols_ato_const <- lm(as.formula(paste("outcome ~ treat +", paste(covariates, collapse = " + "))),
+                    data = card_df, weights = ato_weight)
+est_ols_ato   <- coef(ols_ato_const)["treat"]
+se_ols_ato    <- sqrt(vcovHC(ols_ato_const, type = "HC3")["treat", "treat"])
 
-# ------------------------------------------------------------------------------
-# 5. Method 4: Propensity Score Matching (Base R 1:1 Nearest Neighbor with Caliper)
-# ------------------------------------------------------------------------------
-cat("=== METHOD 4: PROPENSITY SCORE MATCHING (1:1) ===\n")
+# ==============================================================================
+# PART C: 5-FOLD OUT-OF-SAMPLE CROSS-VALIDATION (FACTUAL RMSE & R-LOSS)
+# Addresses Comment 3c: Eliminates in-sample overfitting bias
+# ==============================================================================
+cat("\n=== PART C: 5-FOLD OUT-OF-SAMPLE CROSS-VALIDATION ===\n")
 
-ps_model <- glm(
-  as.formula(paste("treat ~", paste(covariates, collapse = " + "))),
-  data   = card_df,
-  family = binomial()
-)
+K <- 5
+folds <- sample(rep(1:K, length.out = nrow(card_df)))
 
-card_df$ps <- predict(ps_model, type = "response")
-logit_ps <- qlogis(card_df$ps)
-caliper  <- 0.2 * sd(logit_ps)
+oos_pred_dr   <- numeric(nrow(card_df))
+oos_ite_dr    <- numeric(nrow(card_df))
+oos_ite_cf    <- numeric(nrow(card_df))
+oos_m_hat     <- numeric(nrow(card_df)) # Marginal outcome E[Y|X] for R-loss
+oos_e_hat     <- numeric(nrow(card_df)) # Propensity score E[W|X] for R-loss
 
-treated_indices <- which(card_df$treat == 1)
-control_indices <- which(card_df$treat == 0)
-
-matched_treated <- c()
-matched_control <- c()
-available_controls <- control_indices
-
-for (i in treated_indices) {
-  if (length(available_controls) == 0) break
-  distances <- abs(logit_ps[i] - logit_ps[available_controls])
-  min_dist  <- min(distances)
-  if (min_dist <= caliper) {
-    best_match_idx <- which.min(distances)
-    matched_control_id <- available_controls[best_match_idx]
-    matched_treated <- c(matched_treated, i)
-    matched_control <- c(matched_control, matched_control_id)
-    available_controls <- available_controls[-best_match_idx]
-  }
+for (k in 1:K) {
+  train_idx <- which(folds != k)
+  test_idx  <- which(folds == k)
+  
+  train_df <- card_df[train_idx, ]
+  test_df  <- card_df[test_idx, ]
+  
+  # Fit nuisance models on training fold only
+  w_tr <- weightit(ps_formula, data = train_df, method = "ps", estimand = "ATO")
+  m_dr <- lm(as.formula(paste("outcome ~ treat * (", paste(covariates, collapse = " + "), ")")),
+             data = train_df, weights = w_tr$weights)
+  
+  # Out-of-sample factual and ITE predictions
+  oos_pred_dr[test_idx] <- predict(m_dr, newdata = test_df)
+  oos_ite_dr[test_idx]  <- predict(m_dr, newdata = mutate(test_df, treat = 1)) -
+                           predict(m_dr, newdata = mutate(test_df, treat = 0))
+  
+  # Causal Forest out-of-sample ITE & nuisance functions (m_hat, e_hat)
+  cf_tr <- causal_forest(X = X_mat[train_idx, ], Y = train_df$outcome, W = train_df$treat, num.trees = 1000)
+  oos_ite_cf[test_idx] <- predict(cf_tr, newdata = X_mat[test_idx, ])$predictions
+  
+  # Nuisance models for Nie & Wager (2021) R-loss evaluation
+  m_nuis <- lm(as.formula(paste("outcome ~", paste(covariates, collapse = " + "))), data = train_df)
+  e_nuis <- glm(ps_formula, data = train_df, family = binomial())
+  oos_m_hat[test_idx] <- predict(m_nuis, newdata = test_df)
+  oos_e_hat[test_idx] <- predict(e_nuis, newdata = test_df, type = "response")
 }
 
-matched_df <- card_df[c(matched_treated, matched_control), ]
-psm_fit <- lm(
-  as.formula(paste("outcome ~ treat +", paste(covariates, collapse = " + "))),
-  data = matched_df
+# Out-of-sample factual error metrics
+oos_rmse_dr <- sqrt(mean((card_df$outcome - oos_pred_dr)^2))
+oos_mae_dr  <- mean(abs(card_df$outcome - oos_pred_dr))
+outcome_sd  <- sd(card_df$outcome)
+
+# Out-of-sample R-loss: E[ ((Y - m(X)) - (W - e(X)) * tau(X))^2 ]
+y_res <- card_df$outcome - oos_m_hat
+w_res <- card_df$treat - oos_e_hat
+
+rloss_dr_ato <- mean((y_res - w_res * oos_ite_dr)^2)
+rloss_cf     <- mean((y_res - w_res * oos_ite_cf)^2)
+rloss_zero   <- mean((y_res - w_res * 0)^2) # Null homogeneous zero-effect baseline
+
+cat(sprintf("5-Fold OOS Factual RMSE = %.4f (Outcome SD = %.4f) | OOS MAE = %.4f\n",
+            oos_rmse_dr, outcome_sd, oos_mae_dr))
+cat(sprintf("5-Fold OOS R-Loss -> DR-ATO: %.5f | Causal Forest: %.5f | Null Zero-Effect: %.5f\n",
+            rloss_dr_ato, rloss_cf, rloss_zero))
+
+# ==============================================================================
+# PART D: EXPORT HARMONIZED EMPIRICAL TABLES (TABLES 3 & 4 REPLACEMENT)
+# ==============================================================================
+cat("\n=== STEP D: EXPORTING HARMONIZED EMPIRICAL TABLES ===\n")
+
+# Table 3: Harmonized Estimand Comparison & Heterogeneity Diagnostics
+table3_harmonized <- tibble(
+  Analysis_Track = c(
+    "A. Structural IV (College -> Wage)",
+    "A. Structural IV (College -> Wage)",
+    "B. Reduced-Form ITT (Proximity -> Wage)",
+    "B. Reduced-Form ITT (Proximity -> Wage)",
+    "B. Reduced-Form ITT (Proximity -> Wage)",
+    "B. Reduced-Form ITT (Proximity -> Wage)",
+    "B. Reduced-Form ITT (Proximity -> Wage)"
+  ),
+  Method = c(
+    "1. 2SLS Instrumental Variable",
+    "2. GRF Instrumental Forest",
+    "1. DR-ATO Augmented Overlap (Eq. 17)",
+    "2. Causal Forest (GRF Overlap)",
+    "3. Entropy Balancing (ATO Harmonized)",
+    "4. Overlap-Weighted OLS (No Interactions)",
+    "5. TMLE SuperLearner (Unweighted ATE)"
+  ),
+  Target_Estimand = c("LATE", "LATE / CLATE", "ATO (ITT)", "ATO (ITT)", "ATO (ITT)", "ATO (ITT)", "ATE (ITT)"),
+  Point_Estimate  = round(c(late_2sls, late_grf["estimate"], est_dr_ato, est_cf_ato, est_ebal_ato, est_ols_ato, est_tmle_ate), 4),
+  Std_Error       = round(c(se_2sls, late_grf["std.err"], se_dr_ato, se_cf_ato, se_ebal_ato, se_ols_ato, se_tmle_ate), 4),
+  Het_Test_Pval   = round(c(NA, NA, wald_het_pval, cf_het_pval, NA, NA, NA), 4),
+  OOS_R_Loss      = round(c(NA, NA, rloss_dr_ato, rloss_cf, NA, rloss_zero, NA), 5)
 )
-ate_psm <- tidy(psm_fit) %>% filter(term == "treat") %>% pull(estimate)
 
-# ------------------------------------------------------------------------------
-# 6. Method 5: Entropy Balancing (ebal)
-# ------------------------------------------------------------------------------
-cat("=== METHOD 5: ENTROPY BALANCING ===\n")
+print(table3_harmonized)
 
-weight_ebal <- weightit(
-  as.formula(paste("treat ~", paste(covariates, collapse = " + "))),
-  data     = card_df,
-  method   = "ebal",
-  estimand = "ATT"
-)
-
-ebal_fit <- lm(
-  as.formula(paste("outcome ~ treat * (", paste(covariates, collapse = " + "), ")")),
-  data    = card_df,
-  weights = weight_ebal$weights
-)
-
-ate_ebal <- tidy(ebal_fit) %>% filter(term == "treat") %>% pull(estimate)
-
-# Naive OLS Unadjusted Benchmark
-ols_unadj <- lm(outcome ~ treat, data = card_df)
-ate_ols_unadj <- tidy(ols_unadj) %>% filter(term == "treat") %>% pull(estimate)
-
-# OLS Covariate Adjusted Benchmark
-ols_adj <- lm(as.formula(paste("outcome ~ treat +", paste(covariates, collapse = " + "))), data = card_df)
-ate_ols_adj <- tidy(ols_adj) %>% filter(term == "treat") %>% pull(estimate)
-
-# Calculate Digital Twin Validation Metrics
-card_df <- card_df %>%
-  mutate(
-    Y_twin_pred = ifelse(treat == 1, Y_twin_1, Y_twin_0),
-    Residual    = outcome - Y_twin_pred
-  )
-
-val_rmse <- sqrt(mean(card_df$Residual^2))
-val_mae  <- mean(abs(card_df$Residual))
-val_bias <- mean(card_df$Y_twin_pred - card_df$outcome)
-
-# ------------------------------------------------------------------------------
-# 7. Export Metrics CSV
-# ------------------------------------------------------------------------------
-cat("\n=== STEP 7: EXPORTING CSV SUMMARY METRICS ===\n")
-
-summary_results <- tibble(
+# Table 4: Validation & Notation Reconciliation Summary
+table4_validation <- tibble(
   Metric = c(
     "Sample Size (N)",
-    "Treated Count (Near College)",
-    "Control Count (Far)",
-    "1. Doubly Robust ATO Digital Twin ATE (log wage)",
-    "2. Causal Forest ATO ATE (log wage)",
-    "3. TMLE (SuperLearner) ATE (log wage)",
-    "4. Propensity Score Matching ATE (log wage)",
-    "5. Entropy Balancing (ebal) ATT (log wage)",
-    "Naive OLS Unadjusted Effect",
-    "OLS Covariate Adjusted Effect",
-    "Digital Twin Validation RMSE",
-    "Digital Twin Validation MAE",
-    "Digital Twin Validation Bias"
+    "2SLS First-Stage F-Statistic (nearc4 -> college)",
+    "DR-ATO Weighted Estimate (Eq. 17)",
+    "DR-ATO Unweighted Sample Mean (Sec. 4.2 ATE)",
+    "Raw Outcome Standard Deviation (lwage)",
+    "5-Fold Out-of-Sample Factual RMSE",
+    "5-Fold Out-of-Sample Factual MAE",
+    "Share of Units with Significant ITE (95% CI != 0)"
   ),
   Value = round(c(
     nrow(card_df),
-    sum(card_df$treat == 1),
-    sum(card_df$treat == 0),
-    ate_dr_ato,
-    ate_causal_forest,
-    ate_tmle,
-    ate_psm,
-    ate_ebal,
-    ate_ols_unadj,
-    ate_ols_adj,
-    val_rmse,
-    val_mae,
-    val_bias
+    first_stage_f,
+    est_dr_ato,
+    est_dr_ate,
+    outcome_sd,
+    oos_rmse_dr,
+    oos_mae_dr,
+    mean(card_df$ITE_sig_05) * 100
   ), 4)
 )
 
-print(summary_results)
+print(table4_validation)
 
-write_csv(summary_results, "card_digital_twin_metrics.csv")
-write_csv(card_df, "card_twin_predictions.csv")
+write_csv(table3_harmonized, "card_table3_harmonized_benchmarks.csv")
+write_csv(table4_validation, "card_table4_oos_validation.csv")
+write_csv(card_df, "card_twin_predictions_with_cis.csv")
 
-# ------------------------------------------------------------------------------
-# 8. Export High-Resolution PDF Figures
-# ------------------------------------------------------------------------------
-cat("\n=== STEP 8: EXPORTING PDF FIGURES ===\n")
+# ==============================================================================
+# PART E: PUBLICATION-READY FIGURES WITH UNCERTAINTY INTERVALS
+# ==============================================================================
+cat("\n=== STEP E: EXPORTING REVISED FIGURES ===\n")
 
-p1 <- ggplot(card_df, aes(x = Y_twin_pred, y = outcome)) +
-  geom_point(alpha = 0.4, color = "#2b5c8f") +
+# Figure 1: Out-of-Sample Factual Predictions vs. Observed Log Wage
+card_df$oos_pred_dr <- oos_pred_dr
+
+p1 <- ggplot(card_df, aes(x = oos_pred_dr, y = outcome)) +
+  geom_point(alpha = 0.35, color = "#2b5c8f") +
   geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "red", linewidth = 1) +
   labs(
-    title    = "Card (1995) Digital Twin Log-Wage Predictions vs. Actual",
-    subtitle = sprintf("RMSE: %.4f | MAE: %.4f | Bias: %.4f", val_rmse, val_mae, val_bias),
-    x        = "Predicted Log Wage",
+    title    = "Card (1995): 5-Fold Out-of-Sample Factual Predictions vs. Observed Wage",
+    subtitle = sprintf("OOS RMSE: %.4f (Outcome SD: %.4f) | OOS MAE: %.4f",
+                       oos_rmse_dr, outcome_sd, oos_mae_dr),
+    x        = "Out-of-Sample Predicted Log Wage",
     y        = "Observed Log Wage"
   ) +
   theme_minimal(base_size = 12)
 
-ggsave("fig1_card_observed_vs_twin.pdf", plot = p1, width = 7, height = 5)
+ggsave("fig1_card_oos_observed_vs_pred.pdf", plot = p1, width = 7.5, height = 5)
 
-p2 <- ggplot(card_df, aes(x = ITE_twin)) +
-  geom_histogram(fill = "#4682b4", color = "white", bins = 30, alpha = 0.8) +
-  geom_vline(xintercept = ate_dr_ato, color = "darkred", linetype = "solid", linewidth = 1) +
+# Figure 2: Caterpillar Plot of Individual ITT Estimates with 95% HC3 CIs
+caterpillar_df <- card_df %>%
+  arrange(ITE_twin) %>%
+  mutate(rank = row_number()) %>%
+  slice(seq(1, n(), by = 15)) # Every 15th unit for readable error bars
+
+p2 <- ggplot(caterpillar_df, aes(x = rank, y = ITE_twin)) +
+  geom_errorbar(aes(ymin = ITE_ci_low, ymax = ITE_ci_high, color = ITE_sig_05),
+                alpha = 0.7, width = 0.5) +
+  geom_point(aes(color = ITE_sig_05), size = 1.5) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "black", linewidth = 0.8) +
+  geom_hline(yintercept = est_dr_ato, linetype = "solid", color = "#2b5c8f", linewidth = 0.8) +
+  scale_color_manual(
+    values = c("FALSE" = "#95a5a6", "TRUE" = "#c0392b"),
+    labels = c("FALSE" = "95% CI Includes 0 (Noise)", "TRUE" = "95% CI Excludes 0 (p < 0.05)")
+  ) +
   labs(
-    title    = "Distribution of College Proximity Effect (ITE) across Cohort",
-    subtitle = sprintf("Doubly Robust ATO Estimated Cohort ATE = %.4f (approx. %.1f%% wage increase)", 
-                       ate_dr_ato, (exp(ate_dr_ato) - 1) * 100),
-    x        = "Individual Treatment Effect (Log Wage)",
+    title    = "Individual Reduced-Form Proximity Effects with 95% HC3 Confidence Intervals",
+    subtitle = sprintf("Weighted ATO = %.4f (SE = %.4f) | Wald Het p = %.3f | %.1f%% Individually Significant",
+                       est_dr_ato, se_dr_ato, wald_het_pval, mean(card_df$ITE_sig_05) * 100),
+    x        = "Individual Rank (Sorted by Point Estimate)",
+    y        = "Estimated ITT Effect (Log Wage)",
+    color    = "Statistical Significance"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom")
+
+ggsave("fig2_card_ite_caterpillar_cis.pdf", plot = p2, width = 8.5, height = 5.5)
+
+# Figure 3: Structural IV Conditional LATE Distribution (Returns to College Degree)
+p3 <- ggplot(tibble(clate = clate_hat), aes(x = clate)) +
+  geom_histogram(fill = "#27ae60", color = "white", bins = 30, alpha = 0.85) +
+  geom_vline(xintercept = late_grf["estimate"], color = "darkgreen", linetype = "dashed", linewidth = 1) +
+  labs(
+    title    = "Structural IV: Heterogeneous Returns to College Completion (CLATE)",
+    subtitle = sprintf("Instrumental Forest LATE = %.4f (SE = %.4f) | First-Stage F = %.1f",
+                       late_grf["estimate"], late_grf["std.err"], first_stage_f),
+    x        = "Conditional Local Average Treatment Effect (Log Wage)",
     y        = "Count"
   ) +
   theme_minimal(base_size = 12)
 
-ggsave("fig2_card_ite_distribution.pdf", plot = p2, width = 7, height = 5)
+ggsave("fig3_card_structural_iv_clate.pdf", plot = p3, width = 7.5, height = 5)
 
-p3 <- ggplot(card_df, aes(x = Y_twin_pred, y = Residual)) +
-  geom_point(alpha = 0.4, color = "#e65c00") +
-  geom_hline(yintercept = 0, linetype = "dashed", color = "black", linewidth = 1) +
-  labs(
-    title    = "Residual Analysis on Card Dataset",
-    subtitle = "Evaluating Prediction Homoscedasticity across Wage Distribution",
-    x        = "Predicted Log Wage",
-    y        = "Residual Error"
-  ) +
-  theme_minimal(base_size = 12)
-
-ggsave("fig3_card_validation_residuals.pdf", plot = p3, width = 7, height = 5)
-
-cat("\n=== PROCESS COMPLETED FOR CARD (1995) DATASET ===\n")
+cat("\n=== REVISED CARD (1995) EMPIRICAL PIPELINE COMPLETED ===\n")

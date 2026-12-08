@@ -1,13 +1,11 @@
 # ==============================================================================
-# Multi-Method Causal Digital Twin Benchmark on Synthetic Data Simulation
-# Known Data Generating Process (DGP) with Known True ATE & Heterogeneous ITE
-# Evaluates 5 Causal Methods: DR-ATO, Causal Forest, TMLE, PS Matching, & E-Balancing
-# Exports:
-#   - sim_digital_twin_metrics.csv
-#   - sim_twin_predictions.csv
-#   - fig1_sim_observed_vs_twin.pdf
-#   - fig2_sim_ite_distribution.pdf
-#   - fig3_sim_validation_residuals.pdf
+# Monte Carlo Simulation Benchmark: Causal Digital Twin vs. Competing Estimators
+# Addresses Referee Comments:
+#   1. Multi-replication Monte Carlo design (M = 500 replications, N = 2000)
+#   2. Linear vs. Non-Linear / Misspecified DGPs (testing extrapolation bias)
+#   3. Harmonized estimands (Exact weighted ATO vs. ATE vs. ATT)
+#   4. Cross-method PEHE benchmarking (DR-ATO, Causal Forest, T-Learner, E-Bal)
+#   5. Individual-level ITE 95% Confidence Intervals & Heterogeneity Calibration Test
 # ==============================================================================
 
 suppressPackageStartupMessages({
@@ -15,267 +13,309 @@ suppressPackageStartupMessages({
   library(tmle)        # Targeted Maximum Likelihood Estimation
   library(tidyverse)   # Data manipulation & visualization
   library(broom)       # Model tidy summary
-  library(grf)         # Causal Forest engine
+  library(grf)         # Causal Forest & Calibration Test
+  library(sandwich)    # Robust HC3 standard errors for weighted models
 })
 
+# ------------------------------------------------------------------------------
+# 0. Global Simulation Parameters
+# ------------------------------------------------------------------------------
 set.seed(42)
+N_SAMPLE <- 2000
+N_SIM    <- 500   # Set to 500-1000 for publication; use 50 for quick testing
+DGPS     <- c("Linear", "Nonlinear_Misspecified")
+
+cat(sprintf("=== STARTING MONTE CARLO STUDY: %d REPLICATIONS x %d DGPs (N = %d) ===\n",
+            N_SIM, length(DGPS), N_SAMPLE))
 
 # ------------------------------------------------------------------------------
-# 1. Data Generating Process (DGP)
+# 1. Data Generating Process (DGP) Function
 # ------------------------------------------------------------------------------
-cat("=== STEP 1: GENERATING SIMULATION DATASET (N = 2000) ===\n")
-
-N <- 2000
-
-# Confounders
-X1 <- rnorm(N, mean = 0, sd = 1)
-X2 <- rnorm(N, mean = 0, sd = 1)
-X3 <- rbinom(N, size = 1, prob = 0.5)
-
-# Propensity score model with overlap
-logit_p <- -0.2 + 0.5 * X1 - 0.4 * X2 + 0.3 * X3
-p_treat <- 1 / (1 + exp(-logit_p))
-treat   <- rbinom(N, size = 1, prob = p_treat)
-
-# True Heterogeneous Treatment Effect: ITE_i = 2.5 + 1.2*X1 - 0.8*X2
-true_ite <- 2.5 + 1.2 * X1 - 0.8 * X2
-true_ate <- mean(true_ite)
-
-# Baseline potential outcomes
-Y0 <- 10 + 2.0 * X1 + 1.5 * X2 + 3.0 * X3 + rnorm(N, sd = 1)
-Y1 <- Y0 + true_ite
-Y_obs <- ifelse(treat == 1, Y1, Y0)
-
-sim_df <- tibble(
-  id = 1:N, treat = treat, outcome = Y_obs,
-  X1 = X1, X2 = X2, X3 = X3,
-  Y0_true = Y0, Y1_true = Y1, true_ite = true_ite
-)
-
-covariates <- c("X1", "X2", "X3")
-X_mat <- as.matrix(sim_df[, covariates])
-
-cat(sprintf("Generated N = %d | Treated = %d | Control = %d | True ATE = %.4f\n", 
-            N, sum(treat == 1), sum(treat == 0), true_ate))
-
-# ------------------------------------------------------------------------------
-# 2. Method 1: Doubly Robust Overlap Weighting (DR-ATO)
-# ------------------------------------------------------------------------------
-cat("\n=== METHOD 1: DOUBLY ROBUST ATO TWIN ===\n")
-
-weight_ato <- weightit(
-  treat ~ X1 + X2 + X3,
-  data     = sim_df,
-  method   = "ps",
-  estimand = "ATO"
-)
-sim_df$ato_weight <- weight_ato$weights
-
-twin_ato_lm <- lm(
-  outcome ~ treat * (X1 + X2 + X3),
-  data    = sim_df,
-  weights = ato_weight
-)
-
-sim_df <- sim_df %>%
-  mutate(
-    Y_twin_0 = predict(twin_ato_lm, newdata = mutate(sim_df, treat = 0)),
-    Y_twin_1 = predict(twin_ato_lm, newdata = mutate(sim_df, treat = 1)),
-    ITE_twin = Y_twin_1 - Y_twin_0
-  )
-
-ate_dr_ato <- mean(sim_df$ITE_twin)
-
-# ------------------------------------------------------------------------------
-# 3. Method 2: Causal Forest (GRF - Overlap Population)
-# ------------------------------------------------------------------------------
-cat("=== METHOD 2: CAUSAL FOREST (GRF) ===\n")
-
-twin_forest <- causal_forest(
-  X = X_mat,
-  Y = sim_df$outcome,
-  W = sim_df$treat
-)
-
-ate_cf_obj <- average_treatment_effect(twin_forest, target.sample = "overlap")
-ate_causal_forest <- ate_cf_obj["estimate"]
-
-# ------------------------------------------------------------------------------
-# 4. Method 3: Targeted Maximum Likelihood Estimation (TMLE)
-# ------------------------------------------------------------------------------
-cat("=== METHOD 3: TMLE (SUPER LEARNER) ===\n")
-
-tmle_fit <- tmle(
-  Y = sim_df$outcome,
-  A = sim_df$treat,
-  W = X_mat,
-  Q.SL.library = c("SL.glm", "SL.step", "SL.mean"),
-  g.SL.library = c("SL.glm", "SL.step")
-)
-
-ate_tmle <- tmle_fit$estimates$ATE$psi
-
-# ------------------------------------------------------------------------------
-# 5. Method 4: Propensity Score Matching (Base R 1:1 Nearest Neighbor with Caliper)
-# ------------------------------------------------------------------------------
-cat("=== METHOD 4: PROPENSITY SCORE MATCHING (1:1) ===\n")
-
-ps_model <- glm(treat ~ X1 + X2 + X3, data = sim_df, family = binomial())
-sim_df$ps <- predict(ps_model, type = "response")
-logit_ps <- qlogis(sim_df$ps)
-caliper  <- 0.2 * sd(logit_ps)
-
-treated_indices <- which(sim_df$treat == 1)
-control_indices <- which(sim_df$treat == 0)
-
-matched_treated <- c()
-matched_control <- c()
-available_controls <- control_indices
-
-for (i in treated_indices) {
-  if (length(available_controls) == 0) break
-  distances <- abs(logit_ps[i] - logit_ps[available_controls])
-  min_dist  <- min(distances)
-  if (min_dist <= caliper) {
-    best_match_idx <- which.min(distances)
-    matched_control_id <- available_controls[best_match_idx]
-    matched_treated <- c(matched_treated, i)
-    matched_control <- c(matched_control, matched_control_id)
-    available_controls <- available_controls[-best_match_idx]
+generate_data <- function(N, dgp_type = "Linear") {
+  X1 <- rnorm(N, mean = 0, sd = 1)
+  X2 <- rnorm(N, mean = 0, sd = 1)
+  X3 <- rbinom(N, size = 1, prob = 0.5)
+  
+  if (dgp_type == "Linear") {
+    # True propensity score (linear logit)
+    logit_p <- -0.2 + 0.5 * X1 - 0.4 * X2 + 0.3 * X3
+    p_true  <- plogis(logit_p)
+    treat   <- rbinom(N, size = 1, prob = p_true)
+    
+    # True linear ITE & homoscedastic outcome
+    true_ite <- 2.5 + 1.2 * X1 - 0.8 * X2
+    Y0       <- 10 + 2.0 * X1 + 1.5 * X2 + 3.0 * X3 + rnorm(N, sd = 1.0)
+    
+  } else if (dgp_type == "Nonlinear_Misspecified") {
+    # Non-linear propensity score with stronger tail separation
+    logit_p <- -0.3 + 0.7 * X1 - 0.6 * X2 + 0.4 * (X1 * X2) + 0.5 * X3
+    p_true  <- plogis(logit_p)
+    treat   <- rbinom(N, size = 1, prob = p_true)
+    
+    # Non-linear ITE (sinusoidal + quadratic) & heteroscedastic noise
+    true_ite <- 2.5 + 1.5 * sin(pi * X1) + 0.6 * (X2^2 - 1) - 0.9 * (X1 * X3)
+    sigma_i  <- 0.8 + 0.4 * abs(X1)
+    Y0       <- 10 + 2.0 * exp(0.4 * X1) + 1.5 * (X2^2) + 3.0 * X3 + rnorm(N, sd = sigma_i)
   }
+  
+  Y1    <- Y0 + true_ite
+  Y_obs <- ifelse(treat == 1, Y1, Y0)
+  
+  # True overlap weights: w_ATO = e(x) * (1 - e(x))
+  w_ato_true <- p_true * (1 - p_true)
+  
+  tibble(
+    id         = 1:N,
+    treat      = treat,
+    outcome    = Y_obs,
+    X1         = X1,
+    X2         = X2,
+    X3         = X3,
+    p_true     = p_true,
+    w_ato_true = w_ato_true,
+    Y0_true    = Y0,
+    Y1_true    = Y1,
+    true_ite   = true_ite
+  )
 }
 
-matched_df <- sim_df[c(matched_treated, matched_control), ]
-psm_fit <- lm(outcome ~ treat + X1 + X2 + X3, data = matched_df)
-ate_psm <- tidy(psm_fit) %>% filter(term == "treat") %>% pull(estimate)
-
 # ------------------------------------------------------------------------------
-# 6. Method 5: Entropy Balancing (ebal)
+# 2. Single Replication Estimator Suite
 # ------------------------------------------------------------------------------
-cat("=== METHOD 5: ENTROPY BALANCING ===\n")
-
-weight_ebal <- weightit(
-  treat ~ X1 + X2 + X3,
-  data     = sim_df,
-  method   = "ebal",
-  estimand = "ATT"
-)
-
-ebal_fit <- lm(
-  outcome ~ treat * (X1 + X2 + X3),
-  data    = sim_df,
-  weights = weight_ebal$weights
-)
-
-ate_ebal <- tidy(ebal_fit) %>% filter(term == "treat") %>% pull(estimate)
-
-# Naive & Adjusted OLS
-ols_unadj <- lm(outcome ~ treat, data = sim_df)
-ate_ols_unadj <- tidy(ols_unadj) %>% filter(term == "treat") %>% pull(estimate)
-
-ols_adj <- lm(outcome ~ treat + X1 + X2 + X3, data = sim_df)
-ate_ols_adj <- tidy(ols_adj) %>% filter(term == "treat") %>% pull(estimate)
-
-# Digital Twin Validation Metrics against True Observed Outcomes
-sim_df <- sim_df %>%
-  mutate(
-    Y_twin_pred = ifelse(treat == 1, Y_twin_1, Y_twin_0),
-    Residual    = outcome - Y_twin_pred
+run_one_replication <- function(sim_id, N, dgp_type) {
+  df <- generate_data(N, dgp_type)
+  X_mat <- as.matrix(df[, c("X1", "X2", "X3")])
+  
+  # --- Ground-Truth Population Estimands (Harmonized Targets) ---
+  true_ate <- mean(df$true_ite)
+  true_ato <- sum(df$w_ato_true * df$true_ite) / sum(df$w_ato_true)
+  true_att <- mean(df$true_ite[df$treat == 1])
+  
+  # ============================================================================
+  # METHOD 1: Doubly Robust Overlap Weighting (DR-ATO Digital Twin)
+  # ============================================================================
+  w_ato_obj <- weightit(treat ~ X1 + X2 + X3, data = df, method = "ps", estimand = "ATO")
+  df$ato_weight <- w_ato_obj$weights
+  
+  twin_ato_lm <- lm(outcome ~ treat * (X1 + X2 + X3), data = df, weights = ato_weight)
+  
+  # Design matrices for counterfactual predictions (Y1 vs Y0) to get exact ITE SEs
+  df0 <- mutate(df, treat = 0)
+  df1 <- mutate(df, treat = 1)
+  X0_des <- model.matrix(delete.response(terms(twin_ato_lm)), data = df0)
+  X1_des <- model.matrix(delete.response(terms(twin_ato_lm)), data = df1)
+  X_diff <- X1_des - X0_des  # Contrast matrix for individual ITE: tau_i = (X1 - X0) * beta
+  
+  beta_hat <- coef(twin_ato_lm)
+  vcov_hc3 <- vcovHC(twin_ato_lm, type = "HC3")
+  
+  ite_dr_ato    <- as.vector(X_diff %*% beta_hat)
+  ite_dr_ato_se <- sqrt(rowSums((X_diff %*% vcov_hc3) * X_diff))
+  
+  # Individual 95% Confidence Interval Coverage for ITE
+  ite_ci_low  <- ite_dr_ato - 1.96 * ite_dr_ato_se
+  ite_ci_high <- ite_dr_ato + 1.96 * ite_dr_ato_se
+  ite_cov_95  <- mean(df$true_ite >= ite_ci_low & df$true_ite <= ite_ci_high)
+  
+  # Exact Overlap-Weighted ATO Estimate (Fixes Eq. 17 vs Section 4.2 discrepancy)
+  est_dr_ato <- sum(df$ato_weight * ite_dr_ato) / sum(df$ato_weight)
+  
+  # Standard error for ATO using contrast of weighted average covariate vector
+  w_norm     <- df$ato_weight / sum(df$ato_weight)
+  x_bar_diff <- as.vector(t(w_norm) %*% X_diff)
+  se_dr_ato  <- sqrt(as.numeric(t(x_bar_diff) %*% vcov_hc3 %*% x_bar_diff))
+  cov_dr_ato <- as.numeric(abs(est_dr_ato - true_ato) <= 1.96 * se_dr_ato)
+  pehe_dr_ato <- sqrt(mean((ite_dr_ato - df$true_ite)^2))
+  
+  # ============================================================================
+  # METHOD 2: Causal Forest (GRF - Overlap Target & Heterogeneity Calibration)
+  # ============================================================================
+  cf_fit <- causal_forest(X = X_mat, Y = df$outcome, W = df$treat, num.trees = 500)
+  
+  cf_ato_obj <- average_treatment_effect(cf_fit, target.sample = "overlap")
+  est_cf_ato <- unname(cf_ato_obj["estimate"])
+  se_cf_ato  <- unname(cf_ato_obj["std.err"])
+  cov_cf_ato <- as.numeric(abs(est_cf_ato - true_ato) <= 1.96 * se_cf_ato)
+  
+  ite_cf     <- predict(cf_fit)$predictions
+  pehe_cf    <- sqrt(mean((ite_cf - df$true_ite)^2))
+  
+  # Omnibus Heterogeneity Calibration Test (Chernozhukov et al. / GRF)
+  cal_test   <- test_calibration(cf_fit)
+  het_pval   <- cal_test["differential.forest.prediction", "Pr(>t)"]
+  
+  # ============================================================================
+  # METHOD 3: TMLE (ATE Target + T-Learner ITE Benchmark)
+  # ============================================================================
+  tmle_fit <- suppressMessages(tmle(
+    Y = df$outcome,
+    A = df$treat,
+    W = X_mat,
+    Q.SL.library = c("SL.glm", "SL.step", "SL.mean"),
+    g.SL.library = c("SL.glm", "SL.step")
+  ))
+  est_tmle <- tmle_fit$estimates$ATE$psi
+  se_tmle  <- sqrt(tmle_fit$estimates$ATE$var.psi)
+  cov_tmle <- as.numeric(abs(est_tmle - true_ate) <= 1.96 * se_tmle)
+  
+  # Individual ITE from TMLE initial Q-model (Q1W - Q0W)
+  ite_tmle  <- tmle_fit$Qinit$Q[, "Q1W"] - tmle_fit$Qinit$Q[, "Q0W"]
+  pehe_tmle <- sqrt(mean((ite_tmle - df$true_ite)^2))
+  
+  # ============================================================================
+  # METHOD 4: Entropy Balancing (ATT Target + Weighted ITE Benchmark)
+  # ============================================================================
+  w_ebal_obj <- weightit(treat ~ X1 + X2 + X3, data = df, method = "ebal", estimand = "ATT")
+  ebal_lm    <- lm(outcome ~ treat * (X1 + X2 + X3), data = df, weights = w_ebal_obj$weights)
+  
+  ite_ebal   <- predict(ebal_lm, newdata = df1) - predict(ebal_lm, newdata = df0)
+  pehe_ebal  <- sqrt(mean((ite_ebal - df$true_ite)^2))
+  
+  # ATT among treated units
+  treated_idx <- which(df$treat == 1)
+  est_ebal    <- mean(ite_ebal[treated_idx])
+  vcov_ebal   <- vcovHC(ebal_lm, type = "HC3")
+  x_att_diff  <- colMeans(X_diff[treated_idx, , drop = FALSE])
+  se_ebal     <- sqrt(as.numeric(t(x_att_diff) %*% vcov_ebal %*% x_att_diff))
+  cov_ebal    <- as.numeric(abs(est_ebal - true_att) <= 1.96 * se_ebal)
+  
+  # ============================================================================
+  # METHOD 5: OLS Covariate-Adjusted Baseline (ATE Target)
+  # ============================================================================
+  ols_adj  <- lm(outcome ~ treat + X1 + X2 + X3, data = df)
+  est_ols  <- coef(ols_adj)["treat"]
+  se_ols   <- sqrt(vcovHC(ols_adj, type = "HC3")["treat", "treat"])
+  cov_ols  <- as.numeric(abs(est_ols - true_ate) <= 1.96 * se_ols)
+  pehe_ols <- sqrt(mean((est_ols - df$true_ite)^2)) # Constant treatment effect benchmark
+  
+  # Return tidy row for this replication
+  tibble(
+    sim_id      = sim_id,
+    dgp         = dgp_type,
+    Method      = c("1. DR-ATO Digital Twin", "2. Causal Forest (GRF)", 
+                    "3. TMLE (SuperLearner)", "4. Entropy Balancing", "5. OLS Adjusted"),
+    Estimand    = c("ATO", "ATO", "ATE", "ATT", "ATE"),
+    True_Target = c(true_ato, true_ato, true_ate, true_att, true_ate),
+    Estimate    = c(est_dr_ato, est_cf_ato, est_tmle, est_ebal, est_ols),
+    Bias        = Estimate - True_Target,
+    Abs_Bias    = abs(Bias),
+    Sq_Error    = Bias^2,
+    CI_Cov_95   = c(cov_dr_ato, cov_cf_ato, cov_tmle, cov_ebal, cov_ols),
+    PEHE        = c(pehe_dr_ato, pehe_cf, pehe_tmle, pehe_ebal, pehe_ols),
+    ITE_Cov_95  = c(ite_cov_95, NA, NA, NA, NA),
+    Het_Pval    = c(NA, het_pval, NA, NA, NA)
   )
-
-val_rmse <- sqrt(mean(sim_df$Residual^2))
-val_mae  <- mean(abs(sim_df$Residual))
-val_bias <- mean(sim_df$Y_twin_pred - sim_df$outcome)
-ite_pehe <- sqrt(mean((sim_df$ITE_twin - sim_df$true_ite)^2)) # Precision in Estimating Heterogeneous Effects
+}
 
 # ------------------------------------------------------------------------------
-# 7. Export Summary CSV
+# 3. Execute Monte Carlo Loop Across All DGPs
 # ------------------------------------------------------------------------------
-cat("\n=== STEP 7: EXPORTING CSV SUMMARY METRICS ===\n")
-
-summary_results <- tibble(
-  Metric = c(
-    "Simulation Sample Size (N)",
-    "TRUE GROUND-TRUTH ATE",
-    "1. Doubly Robust ATO Digital Twin ATE",
-    "2. Causal Forest ATO ATE",
-    "3. TMLE (SuperLearner) ATE",
-    "4. Propensity Score Matching ATE",
-    "5. Entropy Balancing (ebal) ATT",
-    "Naive OLS Unadjusted Effect",
-    "OLS Covariate Adjusted Effect",
-    "Digital Twin Validation RMSE",
-    "Digital Twin Validation MAE",
-    "Digital Twin Validation Bias",
-    "Digital Twin ITE Error (PEHE RMSE)"
-  ),
-  Value = round(c(
-    N,
-    true_ate,
-    ate_dr_ato,
-    ate_causal_forest,
-    ate_tmle,
-    ate_psm,
-    ate_ebal,
-    ate_ols_unadj,
-    ate_ols_adj,
-    val_rmse,
-    val_mae,
-    val_bias,
-    ite_pehe
-  ), 4)
-)
-
-print(summary_results)
-
-write_csv(summary_results, "sim_digital_twin_metrics.csv")
-write_csv(sim_df, "sim_twin_predictions.csv")
+mc_raw_results <- map_dfr(DGPS, function(dgp_name) {
+  cat(sprintf("\nRunning DGP: %s (%d replications)...\n", dgp_name, N_SIM))
+  map_dfr(1:N_SIM, function(s) {
+    if (s %% 50 == 0) cat(sprintf("  Completed %d / %d\n", s, N_SIM))
+    run_one_replication(s, N_SAMPLE, dgp_name)
+  })
+})
 
 # ------------------------------------------------------------------------------
-# 8. Export PDF Visualizations
+# 4. Aggregate Monte Carlo Performance Metrics (Table 1 Replacement)
 # ------------------------------------------------------------------------------
-cat("\n=== STEP 8: EXPORTING PDF FIGURES ===\n")
+mc_summary <- mc_raw_results %>%
+  group_by(dgp, Method, Estimand) %>%
+  summarise(
+    Mean_Truth    = mean(True_Target),
+    Mean_Estimate = mean(Estimate),
+    Mean_Bias     = mean(Bias),
+    Empirical_SD  = sd(Estimate),
+    Estimand_RMSE = sqrt(mean(Sq_Error)),
+    Cov_95_Pct    = mean(CI_Cov_95) * 100,
+    Mean_PEHE     = mean(PEHE),
+    SD_PEHE       = sd(PEHE),
+    ITE_Cov_95_Pct = mean(ITE_Cov_95, na.rm = TRUE) * 100,
+    Het_Detect_Rate = mean(Het_Pval < 0.05, na.rm = TRUE) * 100,
+    .groups = "drop"
+  ) %>%
+  mutate(across(where(is.numeric), ~ round(.x, 4)))
 
-p1 <- ggplot(sim_df, aes(x = Y_twin_pred, y = outcome)) +
-  geom_point(alpha = 0.4, color = "#2b5c8f") +
-  geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "red", linewidth = 1) +
+cat("\n=== MONTE CARLO SUMMARY TABLE (HARMONIZED ESTIMANDS & FULL PEHE) ===\n")
+print(mc_summary, n = 20)
+
+write_csv(mc_raw_results, "mc_raw_replications.csv")
+write_csv(mc_summary, "mc_summary_table1.csv")
+
+# ------------------------------------------------------------------------------
+# 5. Export Publication-Ready Figures (Bias/Variance & PEHE Across DGPs)
+# ------------------------------------------------------------------------------
+cat("\n=== EXPORTING MONTE CARLO FIGURES ===\n")
+
+# Figure 1: Finite-Sample Bias Distribution Across 500 Replications
+p_bias <- ggplot(mc_raw_results, aes(x = Method, y = Bias, fill = Method)) +
+  geom_boxplot(alpha = 0.75, outlier.alpha = 0.25) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "black", linewidth = 0.8) +
+  facet_wrap(~ dgp, scales = "free_y") +
+  coord_flip() +
   labs(
-    title    = "Simulation: Digital Twin Predictions vs. Actual Observed Outcome",
-    subtitle = sprintf("RMSE: %.4f | MAE: %.4f | Bias: %.4f", val_rmse, val_mae, val_bias),
-    x        = "Predicted Counterfactual Outcome Y",
-    y        = "Observed Outcome Y"
+    title    = sprintf("Monte Carlo Estimand Bias Across %d Replications (N = %d)", N_SIM, N_SAMPLE),
+    subtitle = "Each method evaluated strictly against its harmonized ground-truth estimand (ATO, ATE, or ATT)",
+    x        = NULL,
+    y        = "Estimation Bias (Estimate - True Target Estimand)"
   ) +
-  theme_minimal(base_size = 12)
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "none")
 
-ggsave("fig1_sim_observed_vs_twin.pdf", plot = p1, width = 7, height = 5)
+ggsave("fig1_mc_estimand_bias.pdf", plot = p_bias, width = 10, height = 5)
 
-p2 <- ggplot(sim_df) +
-  geom_density(aes(x = true_ite, fill = "True ITE"), alpha = 0.4) +
-  geom_density(aes(x = ITE_twin, fill = "Estimated DR-ATO Twin ITE"), alpha = 0.4) +
-  geom_vline(xintercept = true_ate, color = "darkgreen", linetype = "dashed", linewidth = 1) +
-  scale_fill_manual(values = c("True ITE" = "#27ae60", "Estimated DR-ATO Twin ITE" = "#2b5c8f")) +
+# Figure 2: Cross-Method PEHE Comparison (Linear vs. Misspecified DGP)
+p_pehe <- ggplot(mc_raw_results, aes(x = Method, y = PEHE, fill = Method)) +
+  geom_boxplot(alpha = 0.75, outlier.alpha = 0.25) +
+  facet_wrap(~ dgp, scales = "free_y") +
+  coord_flip() +
   labs(
-    title    = "Simulation: Distribution of True vs. Estimated Individual Treatment Effects",
-    subtitle = sprintf("True Ground-Truth ATE = %.4f | Estimated DR-ATO ATE = %.4f", true_ate, ate_dr_ato),
-    x        = "Individual Treatment Effect (ITE)",
-    y        = "Density",
-    fill     = "Legend"
+    title    = "Individual Treatment Effect Accuracy (PEHE) Across Competing Methods",
+    subtitle = "Lower PEHE indicates superior recovery of individual-level treatment heterogeneity",
+    x        = NULL,
+    y        = "Precision in Estimation of Heterogeneous Effects (PEHE RMSE)"
   ) +
-  theme_minimal(base_size = 12)
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "none")
 
-ggsave("fig2_sim_ite_distribution.pdf", plot = p2, width = 7, height = 5)
+ggsave("fig2_mc_pehe_comparison.pdf", plot = p_pehe, width = 10, height = 5)
 
-p3 <- ggplot(sim_df, aes(x = Y_twin_pred, y = Residual)) +
-  geom_point(alpha = 0.4, color = "#e65c00") +
-  geom_hline(yintercept = 0, linetype = "dashed", color = "black", linewidth = 1) +
+# Figure 3: Single-Run Diagnostic Visualization (Final Replication ITE + 95% CIs)
+df_diag <- generate_data(N_SAMPLE, "Linear")
+w_diag  <- weightit(treat ~ X1 + X2 + X3, data = df_diag, method = "ps", estimand = "ATO")
+m_diag  <- lm(outcome ~ treat * (X1 + X2 + X3), data = df_diag, weights = w_diag$weights)
+X_d_mat <- model.matrix(delete.response(terms(m_diag)), mutate(df_diag, treat = 1)) -
+           model.matrix(delete.response(terms(m_diag)), mutate(df_diag, treat = 0))
+v_diag  <- vcovHC(m_diag, type = "HC3")
+
+df_diag <- df_diag %>%
+  mutate(
+    ITE_hat = as.vector(X_d_mat %*% coef(m_diag)),
+    ITE_se  = sqrt(rowSums((X_d_mat %*% v_diag) * X_d_mat)),
+    CI_low  = ITE_hat - 1.96 * ITE_se,
+    CI_high = ITE_hat + 1.96 * ITE_se
+  ) %>%
+  arrange(true_ite) %>%
+  mutate(rank = row_number()) %>%
+  slice(seq(1, N_SAMPLE, by = 20)) # Subsample 100 units for visual clarity
+
+p_ci <- ggplot(df_diag, aes(x = rank)) +
+  geom_errorbar(aes(ymin = CI_low, ymax = CI_high), color = "#95a5a6", alpha = 0.7, width = 0.4) +
+  geom_point(aes(y = ITE_hat, color = "Estimated ITE (DR-ATO)"), size = 1.8) +
+  geom_point(aes(y = true_ite, color = "True ITE"), size = 1.8, shape = 17) +
+  scale_color_manual(values = c("Estimated ITE (DR-ATO)" = "#2b5c8f", "True ITE" = "#27ae60")) +
   labs(
-    title    = "Simulation: Validation Residual Analysis",
-    subtitle = "Evaluating Homoscedasticity across Outcome Spectrum",
-    x        = "Predicted Outcome Y",
-    y        = "Residual Error"
+    title    = "Individual-Level Counterfactual Uncertainty Quantification (95% CIs)",
+    subtitle = "Sorted by True ITE (100 representative test units shown with HC3 confidence intervals)",
+    x        = "Unit Rank (Ordered by True Treatment Effect)",
+    y        = "Individual Treatment Effect (ITE)",
+    color    = NULL
   ) +
-  theme_minimal(base_size = 12)
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom")
 
-ggsave("fig3_sim_validation_residuals.pdf", plot = p3, width = 7, height = 5)
+ggsave("fig3_ite_uncertainty_intervals.pdf", plot = p_ci, width = 9, height = 5)
 
-cat("\n=== PROCESS COMPLETED FOR SIMULATION DATASET ===\n")
+cat("\n=== MONTE CARLO SIMULATION COMPLETED SUCCESSFULLY ===\n")

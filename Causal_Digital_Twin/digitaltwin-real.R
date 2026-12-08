@@ -32,8 +32,6 @@ cat("=== STEP 1: LOADING & CLEANING CARD (1995) DATASET ===\n")
 
 data("card", package = "wooldridge")
 
-# Note: Exclude post-treatment variables if testing exogenous baseline;
-# retain standard Card (1995) controls for direct comparability with manuscript.
 card_df <- card %>%
   as_tibble() %>%
   filter(!is.na(lwage), !is.na(IQ), !is.na(KWW), !is.na(educ),
@@ -159,19 +157,30 @@ cf_het_pval <- cal_test["differential.forest.prediction", "Pr(>t)"]
 cat(sprintf("Causal Forest ATO = %.4f (SE = %.4f) | Omnibus Calibration Het p-value = %.4f\n",
             est_cf_ato, se_cf_ato, cf_het_pval))
 
-# 3. Method 3: Entropy Balancing Harmonized to ATO (Overlap Weights)
-# Note: Harmonized to ATO (or compare ATT explicitly if specified)
-weight_ebal_ato <- weightit(ps_formula, data = card_df, method = "ebal", estimand = "ATO")
+# 3. Method 3: Entropy Balancing Harmonized to ATO (Overlap Population)
+# Note: WeightIt ebal allows ATE/ATT/ATC; passing s.weights = ato_weight with
+# estimand = "ATE" balances treated and control moments to the exact ATO target.
+weight_ebal_ato <- weightit(
+  ps_formula,
+  data      = card_df,
+  method    = "ebal",
+  estimand  = "ATE",
+  s.weights = card_df$ato_weight
+)
+
 ebal_ato_lm <- lm(
   as.formula(paste("outcome ~ treat * (", paste(covariates, collapse = " + "), ")")),
   data    = card_df,
   weights = weight_ebal_ato$weights
 )
-w_ebal_norm  <- weight_ebal_ato$weights / sum(weight_ebal_ato$weights)
+
 ite_ebal     <- as.vector(X_diff %*% coef(ebal_ato_lm))
-est_ebal_ato <- sum(w_ebal_norm * ite_ebal)
-x_bar_ebal   <- as.vector(t(w_ebal_norm) %*% X_diff)
+est_ebal_ato <- sum(w_norm * ite_ebal)
+x_bar_ebal   <- as.vector(t(w_norm) %*% X_diff)
 se_ebal_ato  <- sqrt(as.numeric(t(x_bar_ebal) %*% vcovHC(ebal_ato_lm, type = "HC3") %*% x_bar_ebal))
+
+cat(sprintf("Entropy Balancing (ATO Harmonized) = %.4f (SE = %.4f)\n",
+            est_ebal_ato, se_ebal_ato))
 
 # 4. Method 4: TMLE (ATE Target & Overlap-Weighted Plug-In Comparison)
 tmle_fit <- suppressMessages(tmle(
@@ -184,11 +193,17 @@ tmle_fit <- suppressMessages(tmle(
 est_tmle_ate <- tmle_fit$estimates$ATE$psi
 se_tmle_ate  <- sqrt(tmle_fit$estimates$ATE$var.psi)
 
+cat(sprintf("TMLE (SuperLearner ATE) = %.4f (SE = %.4f)\n",
+            est_tmle_ate, se_tmle_ate))
+
 # 5. Method 5: Overlap-Weighted Covariate-Adjusted OLS (Constant Effect ATO)
 ols_ato_const <- lm(as.formula(paste("outcome ~ treat +", paste(covariates, collapse = " + "))),
                     data = card_df, weights = ato_weight)
 est_ols_ato   <- coef(ols_ato_const)["treat"]
 se_ols_ato    <- sqrt(vcovHC(ols_ato_const, type = "HC3")["treat", "treat"])
+
+cat(sprintf("Overlap-Weighted OLS (Constant Effect ATO) = %.4f (SE = %.4f)\n",
+            est_ols_ato, se_ols_ato))
 
 # ==============================================================================
 # PART C: 5-FOLD OUT-OF-SAMPLE CROSS-VALIDATION (FACTUAL RMSE & R-LOSS)
@@ -256,7 +271,6 @@ cat(sprintf("5-Fold OOS R-Loss -> DR-ATO: %.5f | Causal Forest: %.5f | Null Zero
 # ==============================================================================
 cat("\n=== STEP D: EXPORTING HARMONIZED EMPIRICAL TABLES ===\n")
 
-# Table 3: Harmonized Estimand Comparison & Heterogeneity Diagnostics
 table3_harmonized <- tibble(
   Analysis_Track = c(
     "A. Structural IV (College -> Wage)",
@@ -285,7 +299,6 @@ table3_harmonized <- tibble(
 
 print(table3_harmonized)
 
-# Table 4: Validation & Notation Reconciliation Summary
 table4_validation <- tibble(
   Metric = c(
     "Sample Size (N)",
@@ -341,7 +354,7 @@ ggsave("fig1_card_oos_observed_vs_pred.pdf", plot = p1, width = 7.5, height = 5)
 caterpillar_df <- card_df %>%
   arrange(ITE_twin) %>%
   mutate(rank = row_number()) %>%
-  slice(seq(1, n(), by = 15)) # Every 15th unit for readable error bars
+  slice(seq(1, n(), by = 15))
 
 p2 <- ggplot(caterpillar_df, aes(x = rank, y = ITE_twin)) +
   geom_errorbar(aes(ymin = ITE_ci_low, ymax = ITE_ci_high, color = ITE_sig_05),

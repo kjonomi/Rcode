@@ -1,11 +1,20 @@
 ############################################################
 # MEDICAL & INSURANCE POLICY EVALUATION USING REAL PUBLIC DATA
 # - Dataset: Mayo Clinic Primary Biliary Cirrhosis (PBC) Data (`survival` package)
-# - Covariates (X): age, bili (빌리루빈 바이오마커), chol (콜레스테롤), 
+# - Covariates (X): age, bili (빌리루빈 바이오마커),
 #                   copper (혈액 구리 수치), stage (병기), ascites (복수 여부)
 # - Policy Treatment (W): trt (1 = D-penicillamine 치료제, 0 = Placebo 대조군)
-# - Outcome Y: 10년 시점 생존/성공적인 치료 여부 (status != 2)
-# - Safety Control: CRITICAL_OVERRIDE (고위험 합병증/고령) & CATE Upper Bound
+# - Outcome Y: 생존/성공적인 치료 여부 (status != 2; 이식(status=1) 포함, 중도절단 미반영)
+# - Safety Control: CRITICAL_OVERRIDE (고위험 합병증/고령) & One-sided 95% CATE Bound
+#
+# UPDATE NOTES
+#  * cate_upper now uses a ONE-SIDED 95% critical value (t quantile, ~1.66)
+#    instead of 1.96 (the two-sided 95% value).
+#  * cate_lower (one-sided 95% lower bound) is also computed.
+#  * POLICY_BOUND switch: "upper" (original design) or "lower" (conservative).
+#  * Random draws are unchanged: data, split, CATE estimates and clusters are
+#    identical to the previous version; only bounds/approvals change.
+#  * size -> linewidth in ggplot (deprecated argument).
 ############################################################
 
 # ==========================================================
@@ -25,6 +34,11 @@ for (p in needed) {
 }
 
 set.seed(42)
+
+# ---- User options ------------------------------------------
+CONF_LEVEL                 <- 0.95      # one-sided confidence level
+POLICY_BOUND               <- "upper"   # "upper" = original rule, "lower" = conservative rule
+required_benefit_threshold <- 0.10      # minimum benefit (10%p)
 
 # ==========================================================
 # 1. LOAD & PREPARE REAL PUBLIC CLINICAL DATA (PBC DATASET)
@@ -115,11 +129,19 @@ cate_model <- lm(
   data = df_te
 )
 
-# Compute point estimate and 95% Confidence Interval Upper Bound (cate_upper)
+# Point estimate, SE, and ONE-SIDED 95% bounds
 cate_preds <- predict(cate_model, newdata = df_te, se.fit = TRUE)
 df_te$cate_est   <- cate_preds$fit
 df_te$cate_se    <- cate_preds$se.fit
-df_te$cate_upper <- df_te$cate_est + 1.96 * df_te$cate_se # Upper Bound (95% CI)
+# One-sided critical value: t quantile with the CATE regression's residual df
+# (normal approx: qnorm(0.95) = 1.645). 1.96 = qnorm(0.975) is the TWO-sided value.
+crit_val <- qt(CONF_LEVEL, df = cate_model$df.residual)
+
+df_te$cate_upper <- df_te$cate_est + crit_val * df_te$cate_se   # one-sided 95% upper bound
+df_te$cate_lower <- df_te$cate_est - crit_val * df_te$cate_se   # one-sided 95% lower bound
+
+cat(sprintf("One-sided critical value (conf = %.2f, df = %d): %.4f  [qnorm: %.4f]\n",
+            CONF_LEVEL, cate_model$df.residual, crit_val, qnorm(CONF_LEVEL)))
 
 cat(sprintf("Estimated Mean CATE on Real Data Treatment Success: %.2f%%p\n", mean(df_te$cate_est) * 100))
 
@@ -129,13 +151,14 @@ cat(sprintf("Estimated Mean CATE on Real Data Treatment Success: %.2f%%p\n", mea
 
 cat("\nApplying Insurance Reimbursement Policy with Safety Override Controls...\n")
 
-# Required benefit threshold for reimbursement approval (e.g., +10%p improvement)
-required_benefit_threshold <- 0.10 
+cat(sprintf("Policy bound used for eligibility: %s\n", POLICY_BOUND))
+
+policy_bound_value <- if (POLICY_BOUND == "lower") df_te$cate_lower else df_te$cate_upper
 
 df_te <- df_te %>%
   mutate(
-    # Rule 1: cate_upper must meet or exceed the benefit threshold
-    base_policy_eligibility = as.numeric(cate_upper >= required_benefit_threshold),
+    # Rule 1: selected bound must meet or exceed the benefit threshold
+    base_policy_eligibility = as.numeric(policy_bound_value >= required_benefit_threshold),
     
     # Rule 2: Hard fault override (CRITICAL_OVERRIDE) forces denied (0) status regardless of CATE
     final_reimbursement_policy = ifelse(critical_override == 1, 0, base_policy_eligibility)
@@ -159,9 +182,10 @@ best_k <- which.max(sil_scores) + 1
 km_res <- kmeans(cluster_features, centers = best_k, nstart = 25)
 df_te$cluster <- factor(km_res$cluster)
 
-# Sort test set by CATE Upper Bound for clean rank-based plotting
+# Sort test set by the bound used in the policy for clean rank-based plotting
+df_te$policy_bound <- if (POLICY_BOUND == "lower") df_te$cate_lower else df_te$cate_upper
 df_te <- df_te %>%
-  arrange(desc(cate_upper)) %>%
+  arrange(desc(policy_bound)) %>%
   mutate(patient_rank = row_number())
 
 # ==========================================================
@@ -186,21 +210,28 @@ p_pca <- ggplot(pca_df, aes(x = PC1, y = PC2, color = Cluster)) +
 
 ggsave("real_medical_patient_pca_cluster.pdf", plot = p_pca, width = 8, height = 6)
 
-# Figure 2: CATE Upper Bound & Safety Override Policy Cutoff (Fixed Clean X-Axis)
-p_policy <- ggplot(df_te, aes(x = patient_rank, y = cate_upper * 100, fill = factor(final_reimbursement_policy))) +
+# Figure 2: One-sided bound & Safety Override Policy Cutoff
+bound_label <- if (POLICY_BOUND == "lower") "Lower" else "Upper"
+
+p_policy <- ggplot(df_te, aes(x = patient_rank, y = policy_bound * 100,
+                              fill = factor(final_reimbursement_policy, levels = c(0, 1)))) +
   geom_bar(stat = "identity", width = 1) +
-  geom_hline(yintercept = required_benefit_threshold * 100, linetype = "dashed", color = "red", size = 1) +
+  geom_hline(yintercept = required_benefit_threshold * 100, linetype = "dashed", color = "red", linewidth = 1) +
   scale_x_continuous(breaks = seq(0, nrow(df_te), by = 20)) + # Clean numeric ticks every 20 patients
   theme_minimal(base_size = 12) +
   labs(
-    title = "Reimbursement Allocation: Real Data CATE Upper Bound & Safety Override",
-    subtitle = sprintf("Approved Reimbursement: %d / %d Patients | Benefit Threshold: %.0f%%p (Red Line)", 
+    title = sprintf("Reimbursement Allocation: Real Data One-sided 95%% CATE %s Bound & Safety Override", bound_label),
+    subtitle = sprintf("Approved Reimbursement: %d / %d Patients | Benefit Threshold: %.0f%%p (Red Line)",
                        sum(df_te$final_reimbursement_policy), nrow(df_te), required_benefit_threshold * 100),
-    x = "Patients (Ranked by CATE Upper Bound)",
-    y = "CATE Upper Bound (cate_upper, %p)",
+    x = sprintf("Patients (Ranked by CATE %s Bound)", bound_label),
+    y = sprintf("CATE %s Bound (%%p)", bound_label),
     fill = "Reimbursement Approved (W=1)"
   ) +
-  scale_fill_manual(values = c("0" = "gray70", "1" = "#0073C2FF"), labels = c("Denied / Overridden", "Approved"))
+  scale_fill_manual(
+    values = c("0" = "gray70", "1" = "#0073C2FF"),
+    labels = c("0" = "Denied / Overridden", "1" = "Approved"),
+    drop   = FALSE
+  )
 
 ggsave("real_medical_reimbursement_policy_cutoff.pdf", plot = p_policy, width = 8, height = 6)
 
@@ -226,10 +257,29 @@ cluster_summary <- df_te %>%
     Avg_Disease_Stage       = round(mean(comorbidity), 1),
     CATE_Mean_Pct           = round(mean(cate_est) * 100, 2),
     CATE_Upper_Mean_Pct     = round(mean(cate_upper) * 100, 2),
+    CATE_Lower_Mean_Pct     = round(mean(cate_lower) * 100, 2),
     Override_Count          = sum(critical_override),
     Approved_Reimbursement_Pct = round(mean(final_reimbursement_policy) * 100, 1)
   ) %>%
   ungroup()
+
+# Overall summary for the paper (approved vs denied)
+overall_summary <- df_te %>%
+  group_by(final_reimbursement_policy) %>%
+  summarise(
+    n              = n(),
+    mean_cate_pct  = round(mean(cate_est) * 100, 2),
+    mean_se_pct    = round(mean(cate_se) * 100, 2),
+    mean_upper_pct = round(mean(cate_upper) * 100, 2),
+    mean_lower_pct = round(mean(cate_lower) * 100, 2)
+  )
+
+print(cluster_summary)
+print(overall_summary)
+cat(sprintf("Base eligibility: %d / %d | Final approved: %d / %d (%.1f%%)\n",
+            sum(df_te$base_policy_eligibility), nrow(df_te),
+            sum(df_te$final_reimbursement_policy), nrow(df_te),
+            mean(df_te$final_reimbursement_policy) * 100))
 
 # Export Tables to CSV
 write.csv(cluster_summary, "real_medical_cluster_policy_summary.csv", row.names = FALSE)

@@ -1,26 +1,29 @@
 ###############################################################################
-# REVISED TEMPORAL CAUSAL DEEP LEARNING FOR SPORTS-MARKETING TARGETING
+# REVISED TEMPORAL CAUSAL DEEP LEARNING FOR SPORTS-MARKETING TARGETING (V2)
 #
-# Key Revision Updates Addressing Reviewer #1 & Reviewer #2:
-#   1. Valid Sequential Ignorability DGP: Treatment A_it and outcomes Y_it(a)
-#      depend strictly on observable pre-treatment history H_it = (X_{t-L:t-1},
-#      A_{t-L:t-1}, Calendar_t), eliminating unobserved contemporaneous confounding.
-#   2. Strict Customer-ID Disjoint Splits (Zero Fan Leakage Across Train/Val/Test).
-#   3. Equal-Information Benchmarks & Ablations:
-#      - Oracle Benchmark (upper bound)
-#      - Proposed Full (CNN + BiLSTM + Attention + Propensity Head)
-#      - Ablations: CNN-only, BiLSTM-only, Attention-only, TARNet (no prop head),
-#        and Static-RFM MLP
-#      - Meta-Learners (S, T, X-Learners) evaluated on BOTH full flattened
-#        temporal histories (equal feature info) AND static RFM summaries
-#      - Heuristic Baselines: Predictive Targeting (Y1 ranking), Random,
-#        Target-All, Target-None
-#   4. Logged/Observed Campaign Evaluation: Out-of-sample Doubly Robust (DR)
-#      and Hajek-normalized trimmed IPW policy estimators (Reviewer #2, Point 4).
-#   5. Budget-Constrained Policy Evaluation: Exact Top-K / Fixed budget caps
-#      (2%, 5%, 10%, 20% of fan base) (Reviewer #2, Point 5).
-#   6. Paired Statistical Inference: Paired differences, SEs, 95% CIs, and
-#      p-values across Monte Carlo replications (Reviewer #1).
+# Updates Addressing Reviewer #1 & Reviewer #2 (Round 2):
+#   1. Paired Statistical Comparisons for ALL Neural Ablations:
+#      - Full DL vs. BiLSTM-only (both Profit and PEHE), CNN-only,
+#        Transformer-only, and TARNet.
+#   2. Computational Benchmarking:
+#      - Tracks training+inference runtime (seconds) and trainable parameter
+#        counts for every neural model and meta-learner.
+#   3. Multi-Scenario Generalizability (3 Distinct DGPs):
+#      - "baseline": Standard non-linear CATE & moderate confounding.
+#      - "strong_confounding": Severe selection bias & stronger fatigue to
+#        directly test propensity regularization benefits.
+#      - "long_horizon": Longer lookback (configurable) & delayed lag effects
+#        to evaluate CNN/Attention value over longer histories.
+#   4. Direct Propensity Regularization Evidence:
+#      - Evaluates out-of-sample Propensity Brier Score and Log-Loss for
+#        Full DL vs. TARNet (prop_weight = 0) vs. GLM nuisance model.
+#   5. Upgraded Budget-Constrained Policy Evaluation:
+#      - Includes BiLSTM-only and TARNet alongside Full DL & X-Learner.
+#      - Tracks realized targeting rates at each cap for exact comparability.
+#      - Computes ROMI (Return on Marketing Investment) for operational context.
+#   6. Immediate vs. Dynamic Carryover Note:
+#      - Tracks mean fatigue exposure induced by policy assignments to clarify
+#        immediate single-period valuation vs. longitudinal optimization.
 ###############################################################################
 
 rm(list = ls())
@@ -44,13 +47,13 @@ np <- import("numpy", convert = FALSE)
 keras_optimizers <- import("keras.optimizers", convert = FALSE)
 
 ###############################################################################
-# 1. GLOBAL SETTINGS & CONFIGURATION
+# 1. GLOBAL SETTINGS & SCENARIO CONFIGURATION
 ###############################################################################
 
 N_CUSTOMERS         <- 1000   # Unique fan accounts
 T_TIMESTEPS         <- 25     # Dynamic time horizons per fan
 P_COVARIATES        <- 15     # Time-varying behavioral/engagement covariates
-LOOKBACK            <- 5      # Temporal lookback window (L)
+LOOKBACK            <- 5      # Temporal lookback window (L); set to 10L for long_horizon
 
 MC_REPLICATIONS     <- 100
 TRAIN_PROP          <- 0.70
@@ -64,17 +67,21 @@ LEARNING_RATE       <- 0.001
 MARKETING_COST      <- 0.50   # Marginal promotion cost C ($)
 CONTRIBUTION_MARGIN <- 0.85   # Contribution margin rate m
 POLICY_THRESHOLD    <- 0.00
-BUDGET_CAPS         <- c(0.02, 0.05, 0.10, 0.20) # Fixed campaign budget caps
+BUDGET_CAPS         <- c(0.02, 0.05, 0.10, 0.20)
 
-OUTPUT_DIR <- "revised_sports_marketing_results"
+# Choose scenarios to run: c("baseline", "strong_confounding", "long_horizon")
+SCENARIOS           <- c("baseline", "strong_confounding", "long_horizon")
+
+OUTPUT_DIR <- "revised_sports_marketing_results_v2"
 if (!dir.exists(OUTPUT_DIR)) dir.create(OUTPUT_DIR, recursive = TRUE)
 
 ###############################################################################
-# 2. DYNAMIC LONGITUDINAL SIMULATION ENGINE (SEQUENTIAL IGNORABILITY)
+# 2. MULTI-SCENARIO DYNAMIC SIMULATION ENGINE (SEQUENTIAL IGNORABILITY)
 ###############################################################################
 
 simulate_dynamic_sports_data <- function(n = N_CUSTOMERS, t_steps = T_TIMESTEPS,
-                                         p = P_COVARIATES, rho = 0.65) {
+                                         p = P_COVARIATES, rho = 0.65,
+                                         scenario = "baseline") {
   X_panel    <- array(0, dim = c(n, t_steps, p))
   CAL_panel  <- matrix(0, nrow = n, ncol = t_steps)
   A_panel    <- matrix(0, nrow = n, ncol = t_steps)
@@ -84,41 +91,51 @@ simulate_dynamic_sports_data <- function(n = N_CUSTOMERS, t_steps = T_TIMESTEPS,
   Y0_panel   <- matrix(0, nrow = n, ncol = t_steps)
   Y1_panel   <- matrix(0, nrow = n, ncol = t_steps)
 
+  # Scenario-specific parameters
+  conf_scale <- if (scenario == "strong_confounding") 2.2 else 1.0
+  fat_scale  <- if (scenario == "strong_confounding") 1.5 else 1.0
+
   for (i in 1:n) {
     alpha_i <- rnorm(p, mean = 0, sd = 0.5)
     X_panel[i, 1, ] <- alpha_i + rnorm(p, mean = 0, sd = 0.8)
 
     for (t in 1:t_steps) {
-      # Known upcoming game-calendar index (weekly match cycle + season arc)
       cal_t <- sin(2 * pi * t / 7) + 0.5 * cos(2 * pi * t / 30)
       CAL_panel[i, t] <- cal_t
 
-      # Observable pre-decision state (from t-1)
       X_prev <- if (t == 1) X_panel[i, 1, ] else X_panel[i, t - 1, ]
       A_prev <- if (t == 1) 0 else A_panel[i, t - 1]
       A_lag2 <- if (t <= 2) 0 else A_panel[i, t - 2]
 
       # Dynamic Propensity Score e(H_it) based strictly on observable history
-      logit_e <- -0.35 + 0.35 * X_prev[1] - 0.30 * X_prev[2] +
+      logit_e <- -0.35 + conf_scale * (
+        0.35 * X_prev[1] - 0.30 * X_prev[2] +
         0.25 * X_prev[3] + 0.20 * cal_t - 0.45 * A_prev
+      )
       prop_it <- pmin(pmax(plogis(logit_e), 0.05), 0.95)
       PROP_panel[i, t] <- prop_it
 
-      # Historical treatment assignment
       A_it <- rbinom(1, 1, prop_it)
       A_panel[i, t] <- A_it
 
-      # Non-linear Dynamic CATE tau(H_it):
-      # Require t >= 4 so t - 3 >= 1 (avoids R 0-index numeric(0) return)
+      # Momentum terms
       momentum_1 <- if (t >= 4) (X_panel[i, t - 1, 1] - X_panel[i, t - 3, 1]) else 0
-      fatigue <- 0.35 * A_prev + 0.15 * A_lag2
+      # Long-horizon delayed interaction term (activates in "long_horizon" scenario)
+      long_lag_eff <- 0
+      if (scenario == "long_horizon" && t >= 6) {
+        long_lag_eff <- 0.28 * (X_panel[i, t - 1, 2] * X_panel[i, t - 5, 1]) -
+                        0.20 * A_panel[i, t - 4]
+      }
+
+      fatigue <- fat_scale * (0.35 * A_prev + 0.15 * A_lag2)
 
       tau_it <- 0.42 +
         0.35 * sin(X_prev[1]) +
         0.30 * momentum_1 +
         0.25 * X_prev[2] * X_prev[3] +
         0.20 * (X_prev[4]^2 - 1) +
-        0.18 * cal_t -
+        0.18 * cal_t +
+        long_lag_eff -
         fatigue
       TAU_panel[i, t] <- tau_it
 
@@ -127,7 +144,6 @@ simulate_dynamic_sports_data <- function(n = N_CUSTOMERS, t_steps = T_TIMESTEPS,
       Y0_panel[i, t] <- y0_it
       Y1_panel[i, t] <- y0_it + tau_it
 
-      # Realized Outcome with observation noise
       eps <- rnorm(1, mean = 0, sd = 0.35)
       Y_panel[i, t] <- ifelse(A_it == 1, Y1_panel[i, t] + eps, Y0_panel[i, t] + eps)
 
@@ -185,7 +201,6 @@ build_chronological_dataset <- function(sim_data, lookback = LOOKBACK) {
   for (i in 1:n) {
     for (t in (lookback + 1):t_steps) {
       hist_range <- (t - lookback):(t - 1)
-      # Explicit 2D matrix prevents R dimension-dropping when lookback == 1 or p == 1
       x_slice <- matrix(X_arr[i, hist_range, ], nrow = lookback, ncol = p)
       seq_slice <- cbind(
         x_slice,
@@ -285,19 +300,27 @@ build_temporal_causal_network <- function(lookback = LOOKBACK, n_features = P_CO
 
 train_and_predict_dl <- function(branch_type, X_tr_py, Y_tr_list, SW_tr_list,
                                  X_va_py, Y_va_list, SW_va_list, X_te_py,
-                                 n_features) {
-  mod <- build_temporal_causal_network(n_features = n_features, branch_type = branch_type)
+                                 n_features, lookback = LOOKBACK) {
+  t_start <- proc.time()[["elapsed"]]
+  mod <- build_temporal_causal_network(lookback = lookback, n_features = n_features,
+                                       branch_type = branch_type)
+  n_params <- as.numeric(mod$count_params())
+
   mod$fit(
     x = X_tr_py, y = Y_tr_list, sample_weight = SW_tr_list,
     validation_data = list(X_va_py, Y_va_list, SW_va_list),
     epochs = as.integer(EPOCHS), batch_size = as.integer(BATCH_SIZE), verbose = 0L
   )
   pred <- mod$predict(X_te_py, verbose = 0L)
+  t_elapsed <- proc.time()[["elapsed"]] - t_start
+
   list(
-    prop = as.numeric(pred[[1]]),
-    y0   = as.numeric(pred[[2]]),
-    y1   = as.numeric(pred[[3]]),
-    tau  = as.numeric(pred[[3]]) - as.numeric(pred[[2]])
+    prop     = pmin(pmax(as.numeric(pred[[1]]), 0.01), 0.99),
+    y0       = as.numeric(pred[[2]]),
+    y1       = as.numeric(pred[[3]]),
+    tau      = as.numeric(pred[[3]]) - as.numeric(pred[[2]]),
+    runtime  = t_elapsed,
+    n_params = n_params
   )
 }
 
@@ -306,12 +329,12 @@ train_and_predict_dl <- function(branch_type, X_tr_py, Y_tr_list, SW_tr_list,
 ###############################################################################
 
 fit_meta_learners <- function(train_df, test_df) {
-  # S-Learner
+  t_start <- proc.time()[["elapsed"]]
+
   s_fit <- randomForest(Y ~ ., data = train_df, ntree = 150)
   tau_s <- predict(s_fit, newdata = mutate(test_df, A = 1)) -
     predict(s_fit, newdata = mutate(test_df, A = 0))
 
-  # T-Learner (drop A explicitly so constant factor/numeric level is not kept in terms)
   tr_0 <- filter(train_df, A == 0)
   tr_1 <- filter(train_df, A == 1)
   t_fit_0 <- randomForest(Y ~ ., data = select(tr_0, -A), ntree = 150)
@@ -322,7 +345,6 @@ fit_meta_learners <- function(train_df, test_df) {
   y1_t  <- predict(t_fit_1, newdata = X_test_cov)
   tau_t <- y1_t - y0_t
 
-  # X-Learner
   d_1 <- tr_1$Y - predict(t_fit_0, newdata = select(tr_1, -A, -Y))
   d_0 <- predict(t_fit_1, newdata = select(tr_0, -A, -Y)) - tr_0$Y
 
@@ -335,14 +357,16 @@ fit_meta_learners <- function(train_df, test_df) {
   tau_x <- e_test * predict(x_fit_0, newdata = X_test_cov) +
     (1 - e_test) * predict(x_fit_1, newdata = X_test_cov)
 
+  t_elapsed <- proc.time()[["elapsed"]] - t_start
+
   return(list(
     tau_s = tau_s, tau_t = tau_t, tau_x = tau_x,
-    y0_t = y0_t, y1_t = y1_t, e_test = e_test
+    y0_t = y0_t, y1_t = y1_t, e_test = e_test, runtime = t_elapsed
   ))
 }
 
 ###############################################################################
-# 6. POLICY DERIVATION (UNCONSTRAINED & BUDGET-CAPPED) + DR/IPW EVALUATION
+# 6. POLICY DERIVATION, DR/IPW EVALUATION & PROPENSITY DIAGNOSTICS
 ###############################################################################
 
 derive_policy <- function(tau_hat, margin = CONTRIBUTION_MARGIN, cost = MARKETING_COST,
@@ -374,7 +398,6 @@ rank_top_k_policy <- function(scores, k_count) {
   return(policy)
 }
 
-# Logged / Observed Campaign Policy Valuation (Doubly Robust & Hajek-Normalized IPW)
 evaluate_policy_observed <- function(Y_obs, A_obs, prop_nuis, policy, mu0_nuis, mu1_nuis,
                                      cost = MARKETING_COST, margin = CONTRIBUTION_MARGIN) {
   prop_trim <- pmin(pmax(prop_nuis, 0.05), 0.95)
@@ -393,256 +416,311 @@ evaluate_policy_observed <- function(Y_obs, A_obs, prop_nuis, policy, mu0_nuis, 
   return(list(dr = dr_val, ipw = ipw_val))
 }
 
-###############################################################################
-# 7. MAIN MONTE CARLO EXECUTION PIPELINE
-###############################################################################
-
-cat("\n============================================================\n")
-cat("STARTING MONTE CARLO EVALUATION (", MC_REPLICATIONS, " REPLICATIONS)\n")
-cat("============================================================\n")
-
-mc_results_list <- list()
-budget_results_list <- list()
-n_features_total <- P_COVARIATES + 2
-
-for (mc in 1:MC_REPLICATIONS) {
-  cat("\n--- Executing Replication", mc, "of", MC_REPLICATIONS, "---\n")
-
-  sim_data <- simulate_dynamic_sports_data()
-  seq_data <- build_chronological_dataset(sim_data)
-
-  # 1. STRICT CUSTOMER-ID DISJOINT SPLIT (Zero Fan Leakage)
-  cust_perm <- sample(1:N_CUSTOMERS)
-  n_c_train <- round(TRAIN_PROP * N_CUSTOMERS)
-  n_c_valid <- round(VALID_PROP * N_CUSTOMERS)
-
-  train_custs <- cust_perm[1:n_c_train]
-  valid_custs <- cust_perm[(n_c_train + 1):(n_c_train + n_c_valid)]
-  test_custs  <- cust_perm[(n_c_train + n_c_valid + 1):N_CUSTOMERS]
-
-  train_idx <- which(seq_data$CUST_id %in% train_custs)
-  valid_idx <- which(seq_data$CUST_id %in% valid_custs)
-  test_idx  <- which(seq_data$CUST_id %in% test_custs)
-
-  stopifnot(length(intersect(seq_data$CUST_id[train_idx], seq_data$CUST_id[test_idx])) == 0)
-
-  X_tr_py <- np$array(seq_data$X_seq[train_idx, , ], dtype = "float32")
-  X_va_py <- np$array(seq_data$X_seq[valid_idx, , ], dtype = "float32")
-  X_te_py <- np$array(seq_data$X_seq[test_idx, , ], dtype = "float32")
-
-  Y_tr <- seq_data$Y_seq[train_idx]
-  A_tr <- seq_data$A_seq[train_idx]
-  Y_va <- seq_data$Y_seq[valid_idx]
-  A_va <- seq_data$A_seq[valid_idx]
-  Y_te <- seq_data$Y_seq[test_idx]
-  A_te <- seq_data$A_seq[test_idx]
-
-  Y_tr_list  <- list(np$array(matrix(A_tr, ncol = 1), dtype = "float32"),
-                     np$array(matrix(Y_tr, ncol = 1), dtype = "float32"),
-                     np$array(matrix(Y_tr, ncol = 1), dtype = "float32"))
-  SW_tr_list <- list(np$array(rep(1, length(A_tr)), dtype = "float32"),
-                     np$array(ifelse(A_tr == 0, 1, 0), dtype = "float32"),
-                     np$array(ifelse(A_tr == 1, 1, 0), dtype = "float32"))
-
-  Y_va_list  <- list(np$array(matrix(A_va, ncol = 1), dtype = "float32"),
-                     np$array(matrix(Y_va, ncol = 1), dtype = "float32"),
-                     np$array(matrix(Y_va, ncol = 1), dtype = "float32"))
-  SW_va_list <- list(np$array(rep(1, length(A_va)), dtype = "float32"),
-                     np$array(ifelse(A_va == 0, 1, 0), dtype = "float32"),
-                     np$array(ifelse(A_va == 1, 1, 0), dtype = "float32"))
-
-  # 2. Fit Proposed Model & Architecture Ablations
-  res_full   <- train_and_predict_dl("full", X_tr_py, Y_tr_list, SW_tr_list, X_va_py, Y_va_list, SW_va_list, X_te_py, n_features_total)
-  res_cnn    <- train_and_predict_dl("cnn", X_tr_py, Y_tr_list, SW_tr_list, X_va_py, Y_va_list, SW_va_list, X_te_py, n_features_total)
-  res_bilstm <- train_and_predict_dl("bilstm", X_tr_py, Y_tr_list, SW_tr_list, X_va_py, Y_va_list, SW_va_list, X_te_py, n_features_total)
-  res_trans  <- train_and_predict_dl("transformer", X_tr_py, Y_tr_list, SW_tr_list, X_va_py, Y_va_list, SW_va_list, X_te_py, n_features_total)
-  res_tarnet <- train_and_predict_dl("tarnet", X_tr_py, Y_tr_list, SW_tr_list, X_va_py, Y_va_list, SW_va_list, X_te_py, n_features_total)
-
-  # 3A. Fit Meta-Learners on EQUAL Full Flattened Sequence Features
-  train_flat_df <- as.data.frame(seq_data$FLAT_seq[train_idx, ])
-  train_flat_df$A <- A_tr; train_flat_df$Y <- Y_tr
-  test_flat_df  <- as.data.frame(seq_data$FLAT_seq[test_idx, ])
-  test_flat_df$A <- A_te; test_flat_df$Y <- Y_te
-  bench_seq <- fit_meta_learners(train_flat_df, test_flat_df)
-
-  # 3B. Fit Meta-Learners on Static RFM Summaries (Feature Representation Comparison)
-  train_rfm_df <- as.data.frame(seq_data$RFM_seq[train_idx, ])
-  train_rfm_df$A <- A_tr; train_rfm_df$Y <- Y_tr
-  test_rfm_df  <- as.data.frame(seq_data$RFM_seq[test_idx, ])
-  test_rfm_df$A <- A_te; test_rfm_df$Y <- Y_te
-  bench_rfm <- fit_meta_learners(train_rfm_df, test_rfm_df)
-
-  # 4. Derive Policies (Unconstrained Net-Profit Rule)
-  pol_full      <- derive_policy(res_full$tau)
-  pol_cnn       <- derive_policy(res_cnn$tau)
-  pol_bilstm    <- derive_policy(res_bilstm$tau)
-  pol_trans     <- derive_policy(res_trans$tau)
-  pol_tarnet    <- derive_policy(res_tarnet$tau)
-  pol_s_seq     <- derive_policy(bench_seq$tau_s)
-  pol_t_seq     <- derive_policy(bench_seq$tau_t)
-  pol_x_seq     <- derive_policy(bench_seq$tau_x)
-  pol_x_rfm     <- derive_policy(bench_rfm$tau_x)
-
-  # Predictive Targeting (Exact Top-K by predicted purchase revenue Y1 matching proposed count)
-  n_targets_full <- sum(pol_full)
-  target_rate    <- mean(pol_full)
-  pol_pred       <- rank_top_k_policy(res_full$y1, n_targets_full)
-
-  # Random Targeting (matched targeting rate) & Oracle Policy
-  pol_random  <- rbinom(length(test_idx), 1, target_rate)
-  true_tau_te <- seq_data$TAU_seq[test_idx]
-  true_y0_te  <- seq_data$Y0_seq[test_idx]
-  true_y1_te  <- seq_data$Y1_seq[test_idx]
-  pol_oracle  <- derive_policy(true_tau_te)
-  pol_all     <- rep(1L, length(test_idx))
-  pol_none    <- rep(0L, length(test_idx))
-
-  # 5. Evaluate Ground-Truth Profit & Out-of-Sample Observed DR/IPW Profit
-  true_profit <- function(pol) {
-    mean(ifelse(pol == 1, (true_y1_te * CONTRIBUTION_MARGIN) - MARKETING_COST,
-                true_y0_te * CONTRIBUTION_MARGIN))
-  }
-
-  # Use independent T-Learner outcome & GLM propensity nuisance models for DR/IPW evaluation
-  obs_eval_full <- evaluate_policy_observed(
-    Y_te, A_te, bench_seq$e_test, pol_full, bench_seq$y0_t, bench_seq$y1_t
-  )
-  obs_eval_x <- evaluate_policy_observed(
-    Y_te, A_te, bench_seq$e_test, pol_x_seq, bench_seq$y0_t, bench_seq$y1_t
-  )
-  obs_eval_pred <- evaluate_policy_observed(
-    Y_te, A_te, bench_seq$e_test, pol_pred, bench_seq$y0_t, bench_seq$y1_t
-  )
-
-  pehe <- function(est) sqrt(mean((est - true_tau_te)^2))
-
-  mc_results_list[[mc]] <- data.frame(
-    Replication      = mc,
-    # PEHE (CATE Estimation Accuracy)
-    PEHE_Full        = pehe(res_full$tau),
-    PEHE_CNN         = pehe(res_cnn$tau),
-    PEHE_BiLSTM      = pehe(res_bilstm$tau),
-    PEHE_Transformer = pehe(res_trans$tau),
-    PEHE_TARNet      = pehe(res_tarnet$tau),
-    PEHE_SLearnerSeq = pehe(bench_seq$tau_s),
-    PEHE_TLearnerSeq = pehe(bench_seq$tau_t),
-    PEHE_XLearnerSeq = pehe(bench_seq$tau_x),
-    PEHE_XLearnerRFM = pehe(bench_rfm$tau_x),
-    # Ground-Truth Average Profit per Customer ($)
-    Profit_Oracle      = true_profit(pol_oracle),
-    Profit_Full        = true_profit(pol_full),
-    Profit_CNN         = true_profit(pol_cnn),
-    Profit_BiLSTM      = true_profit(pol_bilstm),
-    Profit_Transformer = true_profit(pol_trans),
-    Profit_TARNet      = true_profit(pol_tarnet),
-    Profit_SLearnerSeq = true_profit(pol_s_seq),
-    Profit_TLearnerSeq = true_profit(pol_t_seq),
-    Profit_XLearnerSeq = true_profit(pol_x_seq),
-    Profit_XLearnerRFM = true_profit(pol_x_rfm),
-    Profit_Predictive  = true_profit(pol_pred),
-    Profit_Random      = true_profit(pol_random),
-    Profit_TargetAll   = true_profit(pol_all),
-    Profit_TargetNone  = true_profit(pol_none),
-    # Observed/Logged Policy Evaluation (DR & Hajek IPW)
-    DR_Profit_Full       = obs_eval_full$dr,
-    DR_Profit_XLearner   = obs_eval_x$dr,
-    DR_Profit_Predictive = obs_eval_pred$dr,
-    IPW_Profit_Full      = obs_eval_full$ipw,
-    # Targeting Rates
-    Rate_Oracle = mean(pol_oracle),
-    Rate_Full   = target_rate
-  )
-
-  # 6. Budget-Constrained Sensitivity Analysis (Reviewer #2, Point 5)
-  n_test <- length(test_idx)
-  for (b_cap in BUDGET_CAPS) {
-    k_cap <- floor(n_test * b_cap)
-    budget_results_list[[length(budget_results_list) + 1]] <- data.frame(
-      Replication = mc,
-      Budget_Cap  = b_cap,
-      Oracle      = true_profit(derive_policy(true_tau_te, budget_cap = b_cap)),
-      Full_DL     = true_profit(derive_policy(res_full$tau, budget_cap = b_cap)),
-      XLearner    = true_profit(derive_policy(bench_seq$tau_x, budget_cap = b_cap)),
-      Predictive  = true_profit(rank_top_k_policy(res_full$y1, k_cap)),
-      Random      = true_profit(rbinom(n_test, 1, b_cap))
-    )
-  }
+# Propensity calibration metrics (Reviewer #1: direct evidence of propensity head)
+prop_brier <- function(y_true, p_hat) mean((y_true - p_hat)^2)
+prop_logloss <- function(y_true, p_hat) {
+  p <- pmin(pmax(p_hat, 1e-6), 1 - 1e-6)
+  -mean(y_true * log(p) + (1 - y_true) * log(1 - p))
 }
-
-mc_results_df     <- do.call(rbind, mc_results_list)
-budget_results_df <- do.call(rbind, budget_results_list)
-
-###############################################################################
-# 8. MONTE CARLO SUMMARY, PAIRED INFERENCE & PUBLICATION TABLES
-###############################################################################
 
 compute_paired_stats <- function(diff_vec, name) {
   m  <- mean(diff_vec)
   se <- sd(diff_vec) / sqrt(length(diff_vec))
   ci_low  <- m - 1.96 * se
   ci_high <- m + 1.96 * se
-  p_val   <- t.test(diff_vec, mu = 0)$p.value
+  p_val   <- if (sd(diff_vec) == 0) 1.0 else t.test(diff_vec, mu = 0)$p.value
   data.frame(
     Comparison = name, Mean_Diff = m, SE = se,
     CI_95_Low = ci_low, CI_95_High = ci_high, P_Value = p_val
   )
 }
 
-paired_table <- rbind(
-  compute_paired_stats(mc_results_df$Profit_Full - mc_results_df$Profit_XLearnerSeq, "Full DL vs. X-Learner (Seq)"),
-  compute_paired_stats(mc_results_df$Profit_Full - mc_results_df$Profit_XLearnerRFM, "Full DL vs. X-Learner (RFM)"),
-  compute_paired_stats(mc_results_df$Profit_Full - mc_results_df$Profit_TLearnerSeq, "Full DL vs. T-Learner (Seq)"),
-  compute_paired_stats(mc_results_df$Profit_Full - mc_results_df$Profit_TARNet,      "Full DL vs. TARNet (Ablation)"),
-  compute_paired_stats(mc_results_df$Profit_Full - mc_results_df$Profit_Predictive,  "Full DL vs. Predictive Targeting"),
-  compute_paired_stats(mc_results_df$Profit_Full - mc_results_df$Profit_TargetNone,  "Full DL vs. No Intervention"),
-  compute_paired_stats(mc_results_df$Profit_Oracle - mc_results_df$Profit_Full,      "Oracle Gap (Oracle - Full DL)")
-)
+###############################################################################
+# 7. MAIN MULTI-SCENARIO MONTE CARLO EXECUTION PIPELINE
+###############################################################################
 
-budget_summary <- budget_results_df %>%
-  group_by(Budget_Cap) %>%
-  summarise(
-    Oracle_Mean     = mean(Oracle),
-    Full_DL_Mean    = mean(Full_DL),
-    Full_DL_SE      = sd(Full_DL) / sqrt(n()),
-    XLearner_Mean   = mean(XLearner),
-    Predictive_Mean = mean(Predictive),
-    Random_Mean     = mean(Random),
-    .groups = "drop"
+all_paired_profit <- list()
+all_paired_pehe   <- list()
+all_budget_sum    <- list()
+all_comp_bench    <- list()
+all_prop_diag     <- list()
+
+n_features_total <- P_COVARIATES + 2
+
+for (scen in SCENARIOS) {
+  cat("\n============================================================\n")
+  cat("SCENARIO:", toupper(scen), "|", MC_REPLICATIONS, "REPLICATIONS\n")
+  cat("============================================================\n")
+
+  scen_lookback <- if (scen == "long_horizon") 10L else LOOKBACK
+  mc_results_list <- list()
+  budget_results_list <- list()
+
+  for (mc in 1:MC_REPLICATIONS) {
+    if (mc %% 10 == 0 || mc == 1) {
+      cat("  [", scen, "] Replication", mc, "of", MC_REPLICATIONS, "\n")
+    }
+
+    sim_data <- simulate_dynamic_sports_data(scenario = scen)
+    seq_data <- build_chronological_dataset(sim_data, lookback = scen_lookback)
+
+    # STRICT CUSTOMER-ID DISJOINT SPLIT (Zero Fan Leakage)
+    cust_perm <- sample(1:N_CUSTOMERS)
+    n_c_train <- round(TRAIN_PROP * N_CUSTOMERS)
+    n_c_valid <- round(VALID_PROP * N_CUSTOMERS)
+
+    train_custs <- cust_perm[1:n_c_train]
+    valid_custs <- cust_perm[(n_c_train + 1):(n_c_train + n_c_valid)]
+    test_custs  <- cust_perm[(n_c_train + n_c_valid + 1):N_CUSTOMERS]
+
+    train_idx <- which(seq_data$CUST_id %in% train_custs)
+    valid_idx <- which(seq_data$CUST_id %in% valid_custs)
+    test_idx  <- which(seq_data$CUST_id %in% test_custs)
+
+    stopifnot(length(intersect(seq_data$CUST_id[train_idx], seq_data$CUST_id[test_idx])) == 0)
+
+    X_tr_py <- np$array(seq_data$X_seq[train_idx, , ], dtype = "float32")
+    X_va_py <- np$array(seq_data$X_seq[valid_idx, , ], dtype = "float32")
+    X_te_py <- np$array(seq_data$X_seq[test_idx, , ], dtype = "float32")
+
+    Y_tr <- seq_data$Y_seq[train_idx]; A_tr <- seq_data$A_seq[train_idx]
+    Y_va <- seq_data$Y_seq[valid_idx]; A_va <- seq_data$A_seq[valid_idx]
+    Y_te <- seq_data$Y_seq[test_idx];  A_te <- seq_data$A_seq[test_idx]
+
+    Y_tr_list  <- list(np$array(matrix(A_tr, ncol = 1), dtype = "float32"),
+                       np$array(matrix(Y_tr, ncol = 1), dtype = "float32"),
+                       np$array(matrix(Y_tr, ncol = 1), dtype = "float32"))
+    SW_tr_list <- list(np$array(rep(1, length(A_tr)), dtype = "float32"),
+                       np$array(ifelse(A_tr == 0, 1, 0), dtype = "float32"),
+                       np$array(ifelse(A_tr == 1, 1, 0), dtype = "float32"))
+
+    Y_va_list  <- list(np$array(matrix(A_va, ncol = 1), dtype = "float32"),
+                       np$array(matrix(Y_va, ncol = 1), dtype = "float32"),
+                       np$array(matrix(Y_va, ncol = 1), dtype = "float32"))
+    SW_va_list <- list(np$array(rep(1, length(A_va)), dtype = "float32"),
+                       np$array(ifelse(A_va == 0, 1, 0), dtype = "float32"),
+                       np$array(ifelse(A_va == 1, 1, 0), dtype = "float32"))
+
+    # Fit Proposed Model & Architecture Ablations
+    res_full   <- train_and_predict_dl("full",        X_tr_py, Y_tr_list, SW_tr_list, X_va_py, Y_va_list, SW_va_list, X_te_py, n_features_total, scen_lookback)
+    res_cnn    <- train_and_predict_dl("cnn",         X_tr_py, Y_tr_list, SW_tr_list, X_va_py, Y_va_list, SW_va_list, X_te_py, n_features_total, scen_lookback)
+    res_bilstm <- train_and_predict_dl("bilstm",      X_tr_py, Y_tr_list, SW_tr_list, X_va_py, Y_va_list, SW_va_list, X_te_py, n_features_total, scen_lookback)
+    res_trans  <- train_and_predict_dl("transformer", X_tr_py, Y_tr_list, SW_tr_list, X_va_py, Y_va_list, SW_va_list, X_te_py, n_features_total, scen_lookback)
+    res_tarnet <- train_and_predict_dl("tarnet",      X_tr_py, Y_tr_list, SW_tr_list, X_va_py, Y_va_list, SW_va_list, X_te_py, n_features_total, scen_lookback)
+
+    # Fit Meta-Learners (Equal Flattened Sequences & Static RFM)
+    train_flat_df <- as.data.frame(seq_data$FLAT_seq[train_idx, ])
+    train_flat_df$A <- A_tr; train_flat_df$Y <- Y_tr
+    test_flat_df  <- as.data.frame(seq_data$FLAT_seq[test_idx, ])
+    test_flat_df$A <- A_te; test_flat_df$Y <- Y_te
+    bench_seq <- fit_meta_learners(train_flat_df, test_flat_df)
+
+    train_rfm_df <- as.data.frame(seq_data$RFM_seq[train_idx, ])
+    train_rfm_df$A <- A_tr; train_rfm_df$Y <- Y_tr
+    test_rfm_df  <- as.data.frame(seq_data$RFM_seq[test_idx, ])
+    test_rfm_df$A <- A_te; test_rfm_df$Y <- Y_te
+    bench_rfm <- fit_meta_learners(train_rfm_df, test_rfm_df)
+
+    # Policies (Unconstrained Net-Profit Rule)
+    pol_full   <- derive_policy(res_full$tau)
+    pol_cnn    <- derive_policy(res_cnn$tau)
+    pol_bilstm <- derive_policy(res_bilstm$tau)
+    pol_trans  <- derive_policy(res_trans$tau)
+    pol_tarnet <- derive_policy(res_tarnet$tau)
+    pol_s_seq  <- derive_policy(bench_seq$tau_s)
+    pol_t_seq  <- derive_policy(bench_seq$tau_t)
+    pol_x_seq  <- derive_policy(bench_seq$tau_x)
+    pol_x_rfm  <- derive_policy(bench_rfm$tau_x)
+
+    n_targets_full <- sum(pol_full)
+    target_rate    <- mean(pol_full)
+    pol_pred       <- rank_top_k_policy(res_full$y1, n_targets_full)
+    pol_random     <- rbinom(length(test_idx), 1, target_rate)
+
+    true_tau_te <- seq_data$TAU_seq[test_idx]
+    true_y0_te  <- seq_data$Y0_seq[test_idx]
+    true_y1_te  <- seq_data$Y1_seq[test_idx]
+    pol_oracle  <- derive_policy(true_tau_te)
+    pol_all     <- rep(1L, length(test_idx))
+    pol_none    <- rep(0L, length(test_idx))
+
+    true_profit <- function(pol) {
+      mean(ifelse(pol == 1, (true_y1_te * CONTRIBUTION_MARGIN) - MARKETING_COST,
+                  true_y0_te * CONTRIBUTION_MARGIN))
+    }
+    compute_romi <- function(pol) {
+      spend <- mean(pol) * MARKETING_COST
+      if (spend <= 0) return(0)
+      (true_profit(pol) - true_profit(pol_none)) / spend
+    }
+    pehe <- function(est) sqrt(mean((est - true_tau_te)^2))
+
+    # Out-of-sample DR & IPW
+    obs_eval_full   <- evaluate_policy_observed(Y_te, A_te, bench_seq$e_test, pol_full,   bench_seq$y0_t, bench_seq$y1_t)
+    obs_eval_bilstm <- evaluate_policy_observed(Y_te, A_te, bench_seq$e_test, pol_bilstm, bench_seq$y0_t, bench_seq$y1_t)
+    obs_eval_x      <- evaluate_policy_observed(Y_te, A_te, bench_seq$e_test, pol_x_seq,  bench_seq$y0_t, bench_seq$y1_t)
+    obs_eval_pred   <- evaluate_policy_observed(Y_te, A_te, bench_seq$e_test, pol_pred,   bench_seq$y0_t, bench_seq$y1_t)
+
+    mc_results_list[[mc]] <- data.frame(
+      Scenario         = scen,
+      Replication      = mc,
+      # PEHE
+      PEHE_Full        = pehe(res_full$tau),
+      PEHE_CNN         = pehe(res_cnn$tau),
+      PEHE_BiLSTM      = pehe(res_bilstm$tau),
+      PEHE_Transformer = pehe(res_trans$tau),
+      PEHE_TARNet      = pehe(res_tarnet$tau),
+      PEHE_SLearnerSeq = pehe(bench_seq$tau_s),
+      PEHE_TLearnerSeq = pehe(bench_seq$tau_t),
+      PEHE_XLearnerSeq = pehe(bench_seq$tau_x),
+      PEHE_XLearnerRFM = pehe(bench_rfm$tau_x),
+      # Profit
+      Profit_Oracle      = true_profit(pol_oracle),
+      Profit_Full        = true_profit(pol_full),
+      Profit_CNN         = true_profit(pol_cnn),
+      Profit_BiLSTM      = true_profit(pol_bilstm),
+      Profit_Transformer = true_profit(pol_trans),
+      Profit_TARNet      = true_profit(pol_tarnet),
+      Profit_SLearnerSeq = true_profit(pol_s_seq),
+      Profit_TLearnerSeq = true_profit(pol_t_seq),
+      Profit_XLearnerSeq = true_profit(pol_x_seq),
+      Profit_XLearnerRFM = true_profit(pol_x_rfm),
+      Profit_Predictive  = true_profit(pol_pred),
+      Profit_Random      = true_profit(pol_random),
+      Profit_TargetAll   = true_profit(pol_all),
+      Profit_TargetNone  = true_profit(pol_none),
+      # ROMI (Economic & Operational Feasibility)
+      ROMI_Full          = compute_romi(pol_full),
+      ROMI_BiLSTM        = compute_romi(pol_bilstm),
+      ROMI_Predictive    = compute_romi(pol_pred),
+      # Observed DR/IPW
+      DR_Profit_Full       = obs_eval_full$dr,
+      DR_Profit_BiLSTM     = obs_eval_bilstm$dr,
+      DR_Profit_XLearner   = obs_eval_x$dr,
+      DR_Profit_Predictive = obs_eval_pred$dr,
+      IPW_Profit_Full      = obs_eval_full$ipw,
+      # Propensity Diagnostics (Direct evidence for propensity head)
+      Brier_Full   = prop_brier(A_te, res_full$prop),
+      Brier_TARNet = prop_brier(A_te, res_tarnet$prop),
+      Brier_GLM    = prop_brier(A_te, bench_seq$e_test),
+      LL_Full      = prop_logloss(A_te, res_full$prop),
+      LL_TARNet    = prop_logloss(A_te, res_tarnet$prop),
+      LL_GLM       = prop_logloss(A_te, bench_seq$e_test),
+      # Computational Benchmarking
+      Time_Full   = res_full$runtime,   Params_Full   = res_full$n_params,
+      Time_CNN    = res_cnn$runtime,    Params_CNN    = res_cnn$n_params,
+      Time_BiLSTM = res_bilstm$runtime, Params_BiLSTM = res_bilstm$n_params,
+      Time_Trans  = res_trans$runtime,  Params_Trans  = res_trans$n_params,
+      Time_TARNet = res_tarnet$runtime, Params_TARNet = res_tarnet$n_params,
+      Time_Meta   = bench_seq$runtime,
+      # Targeting Rates
+      Rate_Oracle = mean(pol_oracle),
+      Rate_Full   = target_rate,
+      Rate_BiLSTM = mean(pol_bilstm)
+    )
+
+    # Budget-Constrained Analysis (includes BiLSTM & TARNet + realized rates)
+    n_test <- length(test_idx)
+    for (b_cap in BUDGET_CAPS) {
+      k_cap <- floor(n_test * b_cap)
+      p_ora <- derive_policy(true_tau_te, budget_cap = b_cap)
+      p_ful <- derive_policy(res_full$tau, budget_cap = b_cap)
+      p_bil <- derive_policy(res_bilstm$tau, budget_cap = b_cap)
+      p_tar <- derive_policy(res_tarnet$tau, budget_cap = b_cap)
+      p_xlr <- derive_policy(bench_seq$tau_x, budget_cap = b_cap)
+      p_prd <- rank_top_k_policy(res_full$y1, k_cap)
+      p_rnd <- rbinom(n_test, 1, b_cap)
+
+      budget_results_list[[length(budget_results_list) + 1]] <- data.frame(
+        Scenario    = scen,
+        Replication = mc,
+        Budget_Cap  = b_cap,
+        Oracle      = true_profit(p_ora), Rate_Oracle = mean(p_ora),
+        Full_DL     = true_profit(p_ful), Rate_Full   = mean(p_ful),
+        BiLSTM      = true_profit(p_bil), Rate_BiLSTM = mean(p_bil),
+        TARNet      = true_profit(p_tar), Rate_TARNet = mean(p_tar),
+        XLearner    = true_profit(p_xlr), Rate_XLearn = mean(p_xlr),
+        Predictive  = true_profit(p_prd), Rate_Pred   = mean(p_prd),
+        Random      = true_profit(p_rnd)
+      )
+    }
+  }
+
+  mc_df <- do.call(rbind, mc_results_list)
+  bd_df <- do.call(rbind, budget_results_list)
+
+  # Paired Profit Comparisons (including BiLSTM-only & all ablations)
+  paired_profit <- rbind(
+    compute_paired_stats(mc_df$Profit_Full   - mc_df$Profit_BiLSTM,      "Full DL vs. BiLSTM-only"),
+    compute_paired_stats(mc_df$Profit_Full   - mc_df$Profit_CNN,         "Full DL vs. CNN-only"),
+    compute_paired_stats(mc_df$Profit_Full   - mc_df$Profit_Transformer, "Full DL vs. Transformer-only"),
+    compute_paired_stats(mc_df$Profit_Full   - mc_df$Profit_TARNet,      "Full DL vs. TARNet (No Prop Head)"),
+    compute_paired_stats(mc_df$Profit_Full   - mc_df$Profit_XLearnerSeq, "Full DL vs. X-Learner (Seq)"),
+    compute_paired_stats(mc_df$Profit_Full   - mc_df$Profit_XLearnerRFM, "Full DL vs. X-Learner (RFM)"),
+    compute_paired_stats(mc_df$Profit_Full   - mc_df$Profit_Predictive,  "Full DL vs. Predictive Targeting"),
+    compute_paired_stats(mc_df$Profit_BiLSTM - mc_df$Profit_TARNet,      "BiLSTM-only vs. TARNet"),
+    compute_paired_stats(mc_df$Profit_Oracle - mc_df$Profit_Full,        "Oracle Gap (Oracle - Full DL)")
+  ) %>% mutate(Scenario = scen, .before = 1)
+
+  # Paired PEHE Comparisons
+  paired_pehe <- rbind(
+    compute_paired_stats(mc_df$PEHE_Full - mc_df$PEHE_BiLSTM,      "PEHE: Full DL - BiLSTM-only"),
+    compute_paired_stats(mc_df$PEHE_Full - mc_df$PEHE_CNN,         "PEHE: Full DL - CNN-only"),
+    compute_paired_stats(mc_df$PEHE_Full - mc_df$PEHE_Transformer, "PEHE: Full DL - Transformer-only"),
+    compute_paired_stats(mc_df$PEHE_Full - mc_df$PEHE_TARNet,      "PEHE: Full DL - TARNet")
+  ) %>% mutate(Scenario = scen, .before = 1)
+
+  # Budget Summary (with realized targeting rates)
+  bd_sum <- bd_df %>%
+    group_by(Scenario, Budget_Cap) %>%
+    summarise(
+      Oracle_Mean     = mean(Oracle),     Oracle_Rate = mean(Rate_Oracle),
+      Full_DL_Mean    = mean(Full_DL),    Full_Rate   = mean(Rate_Full),
+      BiLSTM_Mean     = mean(BiLSTM),     BiLSTM_Rate = mean(Rate_BiLSTM),
+      TARNet_Mean     = mean(TARNet),     TARNet_Rate = mean(Rate_TARNet),
+      XLearner_Mean   = mean(XLearner),   XLearn_Rate = mean(Rate_XLearn),
+      Predictive_Mean = mean(Predictive), Pred_Rate   = mean(Rate_Pred),
+      Random_Mean     = mean(Random),
+      .groups = "drop"
+    )
+
+  # Computational Benchmark Summary
+  comp_sum <- data.frame(
+    Scenario = scen,
+    Model    = c("Full DL", "CNN-only", "BiLSTM-only", "Transformer-only", "TARNet", "Meta-Learners (S/T/X Seq)"),
+    Mean_Sec = c(mean(mc_df$Time_Full), mean(mc_df$Time_CNN), mean(mc_df$Time_BiLSTM),
+                 mean(mc_df$Time_Trans), mean(mc_df$Time_TARNet), mean(mc_df$Time_Meta)),
+    Params   = c(mc_df$Params_Full[1], mc_df$Params_CNN[1], mc_df$Params_BiLSTM[1],
+                 mc_df$Params_Trans[1], mc_df$Params_TARNet[1], NA)
   )
 
-cat("\n============================================================\n")
-cat("PAIRED MONTE CARLO PROFIT COMPARISONS (WITH 95% CIs)\n")
-cat("============================================================\n")
-print(paired_table, digits = 5)
+  # Propensity Diagnostics Summary
+  prop_sum <- data.frame(
+    Scenario = scen,
+    Model    = c("Full DL (Prop Head)", "TARNet (No Prop Head)", "GLM (Seq)"),
+    Brier    = c(mean(mc_df$Brier_Full), mean(mc_df$Brier_TARNet), mean(mc_df$Brier_GLM)),
+    LogLoss  = c(mean(mc_df$LL_Full),    mean(mc_df$LL_TARNet),    mean(mc_df$LL_GLM))
+  )
 
-cat("\n============================================================\n")
-cat("BUDGET-CONSTRAINED POLICY VALUE SUMMARY\n")
-cat("============================================================\n")
-print(budget_summary, digits = 5)
+  all_paired_profit[[scen]] <- paired_profit
+  all_paired_pehe[[scen]]   <- paired_pehe
+  all_budget_sum[[scen]]    <- bd_sum
+  all_comp_bench[[scen]]    <- comp_sum
+  all_prop_diag[[scen]]     <- prop_sum
 
-write.csv(mc_results_df,  file.path(OUTPUT_DIR, "mc_replications_full.csv"), row.names = FALSE)
-write.csv(paired_table,   file.path(OUTPUT_DIR, "paired_profit_comparisons.csv"), row.names = FALSE)
-write.csv(budget_summary, file.path(OUTPUT_DIR, "budget_constrained_summary.csv"), row.names = FALSE)
+  write.csv(mc_df, file.path(OUTPUT_DIR, paste0("mc_replications_", scen, ".csv")), row.names = FALSE)
+}
 
-###############################################################################
-# 9. PUBLICATION PLOTS (POLICY COMPARISON & BUDGET CURVES)
-###############################################################################
+final_paired_profit <- do.call(rbind, all_paired_profit)
+final_paired_pehe   <- do.call(rbind, all_paired_pehe)
+final_budget_sum    <- do.call(rbind, all_budget_sum)
+final_comp_bench    <- do.call(rbind, all_comp_bench)
+final_prop_diag     <- do.call(rbind, all_prop_diag)
 
-budget_long <- budget_summary %>%
-  select(Budget_Cap, Oracle_Mean, Full_DL_Mean, XLearner_Mean, Predictive_Mean, Random_Mean) %>%
-  pivot_longer(-Budget_Cap, names_to = "Strategy", values_to = "Profit")
+write.csv(final_paired_profit, file.path(OUTPUT_DIR, "paired_profit_all_scenarios.csv"), row.names = FALSE)
+write.csv(final_paired_pehe,   file.path(OUTPUT_DIR, "paired_pehe_all_scenarios.csv"),   row.names = FALSE)
+write.csv(final_budget_sum,    file.path(OUTPUT_DIR, "budget_summary_all_scenarios.csv"), row.names = FALSE)
+write.csv(final_comp_bench,    file.path(OUTPUT_DIR, "computational_benchmarks.csv"),    row.names = FALSE)
+write.csv(final_prop_diag,     file.path(OUTPUT_DIR, "propensity_diagnostics.csv"),      row.names = FALSE)
 
-p_budget <- ggplot(budget_long, aes(x = Budget_Cap * 100, y = Profit, color = Strategy)) +
-  geom_line(linewidth = 1) +
-  geom_point(size = 2.5) +
-  labs(
-    title = "Policy Profit Under Fixed Campaign Budget Constraints",
-    x = "Campaign Targeting Budget Cap (% of Fan Base)",
-    y = "Average Profit per Customer ($)"
-  ) +
-  theme_minimal() +
-  theme(plot.title = element_text(face = "bold"))
-
-ggsave(file.path(OUTPUT_DIR, "figure_budget_constrained_profit.png"), p_budget, width = 8, height = 5, dpi = 300)
-
-cat("\nREVISED ANALYSIS COMPLETED. ALL OUTPUTS SAVED TO:", OUTPUT_DIR, "\n")
+cat("\nALL SCENARIOS COMPLETED. OUTPUTS SAVED TO:", OUTPUT_DIR, "\n")

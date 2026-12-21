@@ -1,527 +1,321 @@
 ###############################################################################
-# MIMIC-IV BHC TEXT FUNCTIONAL CAUSAL ANALYSIS (SIMULATION ADAPTATION)
-#
-# UNIT:
-#   Simulated admissions (N = 1,000)
-#
-# TREATMENT:
-#   Simulated propensity score exposure (A)
-#
-# OUTCOME:
-#   Y0, Y1, Y = Observed & Counterfactual Functional Outcomes
-#
-# FUNCTIONAL DATA:
-#   L = 30 ordered text segments
-#   P = 5 functional channels
-#
-# METHODS:
-#   1. FPCA-AIPW
-#   2. CNN-LSTM-AIPW (FPCA-based AIPW framework)
-#   3. GF-CNN-LSTM-AIPW (Graph Frequency + FPCA-AIPW)
-#   4. GCN-CNN-LSTM-AIPW (Graph Convolution + FPCA-AIPW)
-#
-# MAIN ESTIMATOR:
-#   2-fold cross-fitted AIPW / doubly robust estimator evaluated across
-#   R = 100 Monte Carlo simulation replications.
+# Revised simulation study: multichannel functional confounders + AIPW
+# (fully simulated data; no MIMIC-IV data are used in this script)
 ###############################################################################
-
 rm(list = ls())
-gc()
 
-options(
-  stringsAsFactors = FALSE,
-  scipen = 999
-)
+SEED      <- 20260828
+R_REPS    <- 100L    # use 2 for a first test run
+N_CORES   <- max(1L, parallel::detectCores() - 1L)
+USE_XGB   <- FALSE   # TRUE: add XGBoost nuisances (package "xgboost")
+USE_TORCH <- FALSE   # TRUE: add a real CNN-LSTM (package "torch")
+N_FOLDS   <- 2L
+L <- 30L; P <- 5L; K <- 5L
+CLIP <- c(0.025, 0.975)
+FVE  <- 0.95; MAX_PC <- 30L
+OUT  <- "results_revision"
+dir.create(OUT, showWarnings = FALSE)
 
-###############################################################################
-# 0. RANDOM SEED & SIMULATION PARAMETERS
-###############################################################################
+pkgs <- c("glmnet", "ggplot2", if (USE_XGB) "xgboost", if (USE_TORCH) "torch")
+for (p in pkgs) if (!requireNamespace(p, quietly = TRUE)) install.packages(p)
+library(glmnet); library(ggplot2)
 
-SEED <- 20260828
-
-N_SIM_REPS <- 100L
-N_SAMPLES <- 1000L
-RHO_CORR <- 0.85
-
-set.seed(SEED)
-
-###############################################################################
-# 1. GLOBAL SETTINGS
-###############################################################################
-
-N_FOLDS <- 2L
-
-L <- 30L
-P <- 5L
-
-LATENT_DIM <- 5L
-
-PROPENSITY_MIN <- 0.025
-PROPENSITY_MAX <- 0.975
-
-###############################################################################
-# 2. PACKAGES
-###############################################################################
-
-required_packages <- c(
-  "data.table",
-  "dplyr",
-  "stringr",
-  "tidyr",
-  "ggplot2",
-  "glmnet",
-  "Matrix",
-  "pROC",
-  "MASS"
-)
-
-for (pkg in required_packages) {
-  if (!requireNamespace(pkg, quietly = TRUE)) {
-    install.packages(
-      pkg,
-      repos = "https://cloud.r-project.org"
-    )
-  }
-}
-
-library(data.table)
-library(dplyr)
-library(stringr)
-library(tidyr)
-library(ggplot2)
-library(glmnet)
-library(Matrix)
-library(pROC)
-library(MASS)
-
-###############################################################################
-# 3. DIRECTORIES
-###############################################################################
-
-PROJECT_DIR <- getwd()
-
-DATA_DIR <- file.path(PROJECT_DIR, "data")
-RESULT_DIR <- file.path(PROJECT_DIR, "results", "MIMIC_IV_DeepGraph_Causal")
-TABLE_DIR <- file.path(RESULT_DIR, "tables")
-FIGURE_DIR <- file.path(RESULT_DIR, "figures")
-MODEL_DIR <- file.path(RESULT_DIR, "models")
-
-dir.create(DATA_DIR, recursive = TRUE, showWarnings = FALSE)
-dir.create(TABLE_DIR, recursive = TRUE, showWarnings = FALSE)
-dir.create(FIGURE_DIR, recursive = TRUE, showWarnings = FALSE)
-dir.create(MODEL_DIR, recursive = TRUE, showWarnings = FALSE)
-
-###############################################################################
-# 4. FUNCTIONAL DATA GENERATING PROCESS (SIMULATION REPLACEMENT)
-###############################################################################
-
+## ---- 1. Data generation ----------------------------------------------------
+# Basis orthonormal under <f,g> = mean(f*g) (Gram-Schmidt via QR)
 make_basis <- function(L) {
-  t <- seq(0, 1, length.out = L)
-  B <- cbind(
-    sin(2 * pi * t),
-    cos(2 * pi * t),
-    sin(4 * pi * t),
-    cos(4 * pi * t),
-    sqrt(2) * (t - 0.5)
-  )
-  for (j in seq_len(ncol(B))) {
-    B[, j] <- B[, j] / sqrt(mean(B[, j]^2))
-  }
+  t <- (seq_len(L) - 0.5) / L
+  raw <- cbind(sin(2*pi*t), cos(2*pi*t), sin(4*pi*t), cos(4*pi*t), t - 0.5)
+  B <- qr.Q(qr(raw)) * sqrt(L)
+  stopifnot(max(abs(crossprod(B) / L - diag(ncol(B)))) < 1e-8)
   B
 }
 
-generate_simulated_data <- function(N = N_SAMPLES, P = 5, L = 30, rho = RHO_CORR, seed = SEED) {
-  set.seed(seed)
+channel_cor <- function(structure, rho, P) {
+  d <- abs(outer(seq_len(P), seq_len(P), "-"))
+  C <- switch(structure,
+    equi  = matrix(rho, P, P),
+    chain = rho^d,
+    block = rho * outer(seq_len(P) <= 2, seq_len(P) <= 2, "=="))
+  diag(C) <- 1
+  C
+}
+
+# signal = "shared":   confounding lies in the cross-channel mean
+# signal = "specific": confounding lies in channel-minus-mean contrasts
+gen_data <- function(N, rho, structure, signal) {
   B <- make_basis(L)
-  K <- ncol(B)
+  lam <- c(1.0, 0.7, 0.5, 0.3, 0.2)
+  C <- channel_cor(structure, rho, P)
+  R <- chol(C)
+  X <- array(0, c(N, L, P)); S <- array(0, c(N, P, K))
+  for (k in seq_len(K))
+    S[, , k] <- sqrt(lam[k]) * matrix(rnorm(N * P), N, P) %*% R
+  for (p in seq_len(P))
+    X[, , p] <- S[, p, ] %*% t(B) / sqrt(sum(lam))   # population scaling
 
-  Sigma_K <- diag(c(1.0, 0.7, 0.5, 0.3, 0.2))
-  X <- array(0, dim = c(N, L, P))
+  # z_k has mean 0 and variance 1 in every scenario
+  z <- sapply(seq_len(K), function(k) {
+    w <- if (signal == "shared") rep(1/P, P) else replace(rep(-1/P, P), k, 1 - 1/P)
+    drop(S[, , k] %*% w) / sqrt(lam[k] * drop(t(w) %*% C %*% w))
+  })
 
-  for (i in seq_len(N)) {
-    common_score <- MASS::mvrnorm(1, mu = rep(0, K), Sigma = Sigma_K)
-    indiv_scores <- MASS::mvrnorm(P, mu = rep(0, K), Sigma = Sigma_K)
+  lp  <- 0.5*z[,1] - 0.4*z[,2] + 0.3*z[,3] - 0.2*(z[,4]^2 - 1)
+  e   <- pmin(pmax(plogis(lp), CLIP[1]), CLIP[2])
+  A   <- rbinom(N, 1, e)
+  mu0 <- 0.8*z[,1] + 0.5*z[,2] - 0.4*z[,3] + 0.3*(z[,4]^2 - 1)
+  tau <- 1 + 0.5*z[,1] - 0.4*z[,2] + 0.3*z[,3] - 0.2*z[,5]
+  Y   <- mu0 + A * tau + rnorm(N, sd = 0.5)
+  list(X = X, A = A, Y = Y, tau = tau, e = e, z = z, ATE = 1)  # population ATE
+}
 
-    scores <- sqrt(rho) * matrix(rep(common_score, each = P), nrow = P, ncol = K) +
-              sqrt(1 - rho) * indiv_scores
+## ---- 2. Representations (everything estimated on the training fold) --------
+scale_channels <- function(Xtr, Xte) {
+  for (p in seq_len(dim(Xtr)[3])) {
+    m <- mean(Xtr[, , p]); s <- sd(as.vector(Xtr[, , p]))
+    Xtr[, , p] <- (Xtr[, , p] - m) / s
+    Xte[, , p] <- (Xte[, , p] - m) / s
+  }
+  list(tr = Xtr, te = Xte)
+}
 
-    for (p in seq_len(P)) {
-      X[i, , p] <- as.numeric(B %*% scores[p, ])
+# Channel graph: absolute partial correlations estimated from training data
+estimate_graph <- function(Xtr) {
+  Th <- solve(cor(matrix(Xtr, ncol = P)) + diag(1e-3, P))
+  W <- abs(-cov2cor(Th)); diag(W) <- 0
+  W
+}
+norm_adj <- function(W) {
+  d <- rowSums(W); Di <- diag(ifelse(d > 0, 1/sqrt(d), 0))
+  Di %*% W %*% Di
+}
+graph_operator <- function(type, W, gamma = 1) {
+  eig <- eigen(diag(P) - norm_adj(W), symmetric = TRUE)
+  U <- eig$vectors
+  switch(type,
+    gft_only = U,   # pure rotation (sanity check: should match no filtering)
+    lowpass  = U %*% diag(1 / (1 + gamma * pmax(eig$values, 0))) %*% t(U),
+    gcn      = norm_adj(W + diag(P)))   # renormalized graph convolution
+}
+apply_channels <- function(X, H) array(matrix(X, ncol = P) %*% H, dim(X))
+
+# Second-difference roughness penalty along segment position
+smooth_segments <- function(X, lambda = 1) {
+  D <- diff(diag(L), differences = 2)
+  S <- solve(diag(L) + lambda * crossprod(D))
+  for (p in seq_len(P)) X[, , p] <- X[, , p] %*% S
+  X
+}
+
+fpca_scores <- function(Xtr, Xte) {
+  M1 <- matrix(Xtr, nrow = dim(Xtr)[1]); M2 <- matrix(Xte, nrow = dim(Xte)[1])
+  pc <- prcomp(M1, center = TRUE, scale. = FALSE)
+  nv <- which(cumsum(pc$sdev^2) / sum(pc$sdev^2) >= FVE)[1]
+  nv <- max(2L, min(nv, MAX_PC))
+  list(tr = pc$x[, 1:nv, drop = FALSE],
+       te = predict(pc, M2)[, 1:nv, drop = FALSE])
+}
+
+## ---- 3. Optional CNN-LSTM representation -----------------------------------
+# Conv1d(P->16, width 3) - ReLU - MaxPool(2) - LSTM(16) - Dense(8) - 3 heads
+# (propensity, Y0, Y1). Adam lr 0.005, batch 64, <=100 epochs, patience 10.
+cnn_lstm_scores <- function(Xtr, Xte, A, Y) {
+  library(torch)
+  torch_set_num_threads(1)
+  torch_manual_seed(sample.int(1e6, 1))
+  Net <- nn_module(
+    initialize = function() {
+      self$conv <- nn_conv1d(P, 16, kernel_size = 3, padding = 1)
+      self$lstm <- nn_lstm(16, 16, batch_first = TRUE)
+      self$fc <- nn_linear(16, 8)
+      self$hp <- nn_linear(8, 1); self$h0 <- nn_linear(8, 1); self$h1 <- nn_linear(8, 1)
+    },
+    encode = function(x) {
+      h <- nnf_max_pool1d(nnf_relu(self$conv(x)), 2)$permute(c(1, 3, 2))
+      o <- self$lstm(h)[[1]]
+      nnf_relu(self$fc(o[, o$size(2), ]))
+    },
+    forward = function(x) {
+      z <- self$encode(x)
+      list(self$hp(z)$squeeze(2), self$h0(z)$squeeze(2), self$h1(z)$squeeze(2))
+    })
+  x <- torch_tensor(aperm(Xtr, c(1, 3, 2)))
+  a <- torch_tensor(as.numeric(A)); y <- torch_tensor(as.numeric(Y))
+  net <- Net(); opt <- optim_adam(net$parameters, lr = 0.005, weight_decay = 1e-4)
+  val <- sample.int(length(A), floor(0.2 * length(A)))
+  fit <- setdiff(seq_along(A), val)
+  loss_fn <- function(i) {
+    o <- net(x[i, , , drop = FALSE])
+    mu <- a[i] * o[[3]] + (1 - a[i]) * o[[2]]
+    nnf_mse_loss(mu, y[i]) + nnf_binary_cross_entropy_with_logits(o[[1]], a[i])
+  }
+  best <- Inf; wait <- 0; state <- NULL
+  for (epoch in 1:100) {
+    net$train()
+    for (b in split(sample(fit), ceiling(seq_along(fit) / 64))) {
+      opt$zero_grad(); loss <- loss_fn(b); loss$backward(); opt$step()
+    }
+    net$eval()
+    with_no_grad({ v <- loss_fn(val)$item() })
+    if (v < best) {
+      best <- v; wait <- 0
+      state <- lapply(net$state_dict(), function(s) s$clone())
+    } else wait <- wait + 1
+    if (wait >= 10) break
+  }
+  net$load_state_dict(state); net$eval()
+  with_no_grad({
+    tr <- as_array(net$encode(x))
+    te <- as_array(net$encode(torch_tensor(aperm(Xte, c(1, 3, 2)))))
+  })
+  list(tr = tr, te = te)
+}
+
+## ---- 4. Nuisance models (outcome fitted separately by arm) -----------------
+nuisance <- function(Ztr, Zte, A, Y, learner = "glmnet") {
+  if (learner == "glmnet") {
+    fit <- function(X, y, fam, new) as.numeric(predict(
+      cv.glmnet(X, y, family = fam, alpha = 0.5, nfolds = 5),
+      newx = new, s = "lambda.min", type = "response"))
+  } else {
+    # fixed, shallow settings; report them in the paper
+    fit <- function(X, y, fam, new) {
+      obj <- if (fam == "binomial") "binary:logistic" else "reg:squarederror"
+      m <- xgboost::xgb.train(
+        params = list(objective = obj, max_depth = 2, eta = 0.05,
+                      subsample = 0.8, nthread = 1),
+        data = xgboost::xgb.DMatrix(X, label = y), nrounds = 200)
+      as.numeric(predict(m, xgboost::xgb.DMatrix(new)))
     }
   }
+  list(e  = fit(Ztr, A, "binomial", Zte),
+       m1 = fit(Ztr[A == 1, , drop = FALSE], Y[A == 1], "gaussian", Zte),
+       m0 = fit(Ztr[A == 0, , drop = FALSE], Y[A == 0], "gaussian", Zte))
+}
 
-  for (p in seq_len(P)) {
-    m_p <- mean(X[, , p])
-    s_p <- sd(as.numeric(X[, , p]))
-    if (s_p > 1e-8) X[, , p] <- (X[, , p] - m_p) / s_p
+## ---- 5. Estimators ---------------------------------------------------------
+METHODS <- c("Naive", "Oracle-AIPW", "Raw-AIPW", "FPCA-IPW", "FPCA-OR",
+             "FPCA-AIPW", "Smooth-FPCA-AIPW", "GFT-only-AIPW",
+             "LowPass-FPCA-AIPW", "GCN-FPCA-AIPW",
+             if (USE_XGB) "FPCA-AIPW-XGB",
+             if (USE_TORCH) c("CNN-LSTM-AIPW", "LowPass-CNN-LSTM-AIPW",
+                              "GCN-CNN-LSTM-AIPW"))
+
+represent <- function(method, Xtr, Xte, A, Y) {
+  s <- scale_channels(Xtr, Xte)
+  op <- if (grepl("^GFT-only", method)) "gft_only" else
+        if (grepl("^LowPass", method)) "lowpass" else
+        if (grepl("^GCN", method)) "gcn" else NULL
+  if (!is.null(op)) {
+    H <- graph_operator(op, estimate_graph(s$tr))
+    s <- list(tr = apply_channels(s$tr, H), te = apply_channels(s$te, H))
   }
-
-  z1 <- apply(X[, , 1], 1, mean)
-  z2 <- apply(X[, , 2] * B[, 1], 1, mean)
-  z3 <- apply(X[, , 3] * B[, 2], 1, mean)
-  z4 <- apply(X[, , 4] * B[, 3], 1, mean)
-  z5 <- apply(X[, , 5] * B[, 4], 1, mean)
-
-  e_true <- plogis(0.3 * z1 - 0.25 * z2 + 0.2 * z3 - 0.15 * z4^2)
-  e_true <- pmin(pmax(e_true, PROPENSITY_MIN), PROPENSITY_MAX)
-
-  A <- rbinom(N, 1, e_true)
-
-  mu0 <- 0.8 * z1 + 0.5 * z2 - 0.4 * z3 + 0.3 * z4^2
-  tau <- 1.0 + 0.5 * z1 - 0.4 * z2 + 0.3 * z3 - 0.2 * z5
-
-  eps <- rnorm(N, mean = 0, sd = 0.5)
-  Y0 <- mu0 + eps
-  Y1 <- mu0 + tau + eps
-  Y <- ifelse(A == 1, Y1, Y0)
-
-  list(
-    X = X,
-    A = as.numeric(A),
-    Y = as.numeric(Y),
-    Y0 = as.numeric(Y0),
-    Y1 = as.numeric(Y1),
-    tau = as.numeric(tau),
-    e_true = as.numeric(e_true),
-    true_ATE = mean(tau)
-  )
+  if (grepl("^Smooth", method))
+    s <- list(tr = smooth_segments(s$tr), te = smooth_segments(s$te))
+  if (grepl("CNN-LSTM", method)) return(cnn_lstm_scores(s$tr, s$te, A, Y))
+  if (method == "Raw-AIPW")
+    return(list(tr = matrix(s$tr, nrow = length(A)),
+                te = matrix(s$te, nrow = dim(s$te)[1])))
+  fpca_scores(s$tr, s$te)
 }
 
-###############################################################################
-# 5. GRAPH DEFINITIONS & TRANSFORMATIONS
-###############################################################################
-
-A_GRAPH <- matrix(0, nrow = P, ncol = P)
-A_GRAPH[1, 2] <- 1; A_GRAPH[2, 1] <- 1
-A_GRAPH[2, 3] <- 1; A_GRAPH[3, 2] <- 1
-A_GRAPH[2, 4] <- 1; A_GRAPH[4, 2] <- 1
-A_GRAPH[4, 5] <- 1; A_GRAPH[5, 4] <- 1
-
-D_GRAPH <- diag(rowSums(A_GRAPH))
-D_INV_SQRT <- diag(ifelse(diag(D_GRAPH) > 0, 1 / sqrt(diag(D_GRAPH)), 0))
-
-A_NORM <- D_INV_SQRT %*% A_GRAPH %*% D_INV_SQRT
-L_GRAPH <- D_GRAPH - A_GRAPH
-EIG_GRAPH <- eigen(L_GRAPH, symmetric = TRUE)
-U_GRAPH <- EIG_GRAPH$vectors
-
-graph_frequency_transform <- function(X) {
-  N_local <- dim(X)[1]
-  L_local <- dim(X)[2]
-  P_local <- dim(X)[3]
-
-  out <- array(0, dim = c(N_local, L_local, P_local))
-  for (i in seq_len(N_local)) {
-    out[i, , ] <- X[i, , ] %*% U_GRAPH
+estimate <- function(method, d, folds) {
+  N <- length(d$A)
+  if (method == "Naive") {
+    y1 <- d$Y[d$A == 1]; y0 <- d$Y[d$A == 0]
+    est <- mean(y1) - mean(y0)
+    se <- sqrt(var(y1)/length(y1) + var(y0)/length(y0))
+    e <- m1 <- m0 <- rep(NA_real_, N)
+  } else {
+    e <- m1 <- m0 <- numeric(N)
+    for (k in seq_len(N_FOLDS)) {
+      tr <- which(folds != k); te <- which(folds == k)
+      Z <- if (method == "Oracle-AIPW") {
+        V <- cbind(d$z, d$z[, 4]^2); list(tr = V[tr, ], te = V[te, ])
+      } else represent(method, d$X[tr, , , drop = FALSE],
+                       d$X[te, , , drop = FALSE], d$A[tr], d$Y[tr])
+      f <- nuisance(Z$tr, Z$te, d$A[tr], d$Y[tr],
+                    if (grepl("XGB", method)) "xgb" else "glmnet")
+      e[te] <- f$e; m1[te] <- f$m1; m0[te] <- f$m0
+    }
+    e <- pmin(pmax(e, CLIP[1]), CLIP[2])
+    phi <- switch(method,
+      "FPCA-IPW" = d$A*d$Y/e - (1 - d$A)*d$Y/(1 - e),
+      "FPCA-OR"  = m1 - m0,
+      m1 - m0 + d$A*(d$Y - m1)/e - (1 - d$A)*(d$Y - m0)/(1 - e))
+    est <- mean(phi)
+    # No simple valid SE for the plug-in IPW / outcome-regression versions
+    se <- if (method %in% c("FPCA-IPW", "FPCA-OR")) NA_real_ else sd(phi)/sqrt(N)
   }
-  out
+  ess <- function(w) sum(w)^2 / sum(w^2)
+  is_naive <- method == "Naive"
+  data.frame(
+    Method = method, Est = est, SE = se,
+    Cover = as.numeric(abs(est - d$ATE) <= 1.96 * se),
+    Width = 3.92 * se,
+    PEHE = if (is_naive || method == "FPCA-IPW") NA else sqrt(mean((m1 - m0 - d$tau)^2)),
+    Outcome_RMSE = if (is_naive || method == "FPCA-IPW") NA else
+      sqrt(mean((d$Y - ifelse(d$A == 1, m1, m0))^2)),
+    ESS_treated = if (is_naive) NA else ess(1 / e[d$A == 1]),
+    ESS_control = if (is_naive) NA else ess(1 / (1 - e[d$A == 0])),
+    e_q05 = if (is_naive) NA else unname(quantile(e, 0.05)),
+    e_q95 = if (is_naive) NA else unname(quantile(e, 0.95)))
 }
 
-graph_convolution_transform <- function(X) {
-  N_local <- dim(X)[1]
-  L_local <- dim(X)[2]
-  P_local <- dim(X)[3]
+## ---- 6. Scenarios and Monte Carlo ------------------------------------------
+# Baseline, then vary one factor at a time, for both signal types
+base <- data.frame(N = 1000, rho = 0.85, structure = "equi")
+grid <- rbind(base,
+              transform(base, N = 500),  transform(base, N = 2000),
+              transform(base, rho = 0.2), transform(base, rho = 0.5),
+              transform(base, structure = "chain"),
+              transform(base, structure = "block"))
+scen <- merge(grid, data.frame(signal = c("shared", "specific")))
 
-  out <- array(0, dim = c(N_local, L_local, P_local))
-  for (i in seq_len(N_local)) {
-    out[i, , ] <- X[i, , ] %*% t(A_NORM)
-  }
-  out
+one_rep <- function(r, s) {
+  set.seed(SEED + r)
+  d <- gen_data(s$N, s$rho, s$structure, s$signal)
+  folds <- sample(rep(seq_len(N_FOLDS), length.out = s$N))
+  do.call(rbind, lapply(METHODS, function(m) {
+    set.seed(SEED + 10000 + r)          # same CV randomness for every method
+    cbind(s, Rep = r, estimate(m, d, folds), row.names = NULL)
+  }))
 }
 
-###############################################################################
-# 6. MODEL FIT UTILITIES
-###############################################################################
-
-standardize_matrix_train_test <- function(X_train, X_test) {
-  X_train <- as.matrix(X_train)
-  X_test <- as.matrix(X_test)
-
-  mu <- colMeans(X_train)
-  ss <- apply(X_train, 2, sd)
-  ss[!is.finite(ss) | ss < 1e-8] <- 1
-
-  X_train_s <- sweep(sweep(X_train, 2, mu, "-"), 2, ss, "/")
-  X_test_s  <- sweep(sweep(X_test, 2, mu, "-"), 2, ss, "/")
-
-  X_train_s[!is.finite(X_train_s)] <- 0
-  X_test_s[!is.finite(X_test_s)]   <- 0
-
-  list(train = X_train_s, test = X_test_s)
+cl <- parallel::makeCluster(N_CORES)
+invisible(parallel::clusterEvalQ(cl, library(glmnet)))
+parallel::clusterExport(cl, ls())
+raw <- list()
+for (j in seq_len(nrow(scen))) {
+  raw[[j]] <- do.call(rbind, parallel::parLapply(cl, seq_len(R_REPS), one_rep,
+                                                 s = scen[j, ]))
+  saveRDS(raw[[j]], file.path(OUT, sprintf("scenario_%02d.rds", j)))
+  cat("Finished scenario", j, "of", nrow(scen), "\n")
 }
+parallel::stopCluster(cl)
+raw <- do.call(rbind, raw)
 
-fit_propensity_glmnet <- function(X, A) {
-  cv.glmnet(
-    x = as.matrix(X),
-    y = as.numeric(A),
-    family = "binomial",
-    alpha = 0.5,
-    nfolds = 5,
-    type.measure = "deviance"
-  )
-}
+## ---- 7. Summaries, table and figure (all computed from the results) --------
+keys <- c("signal", "structure", "rho", "N", "Method")
+summ <- do.call(rbind, lapply(split(raw, raw[keys], drop = TRUE), function(x) {
+  err <- x$Est - 1
+  cbind(x[1, keys],
+        Bias = mean(err), Abs_Bias_of_Mean = abs(mean(err)),
+        MCSE_Bias = sd(err) / sqrt(nrow(x)),
+        ATE_RMSE = sqrt(mean(err^2)),
+        Emp_SD = sd(x$Est), Mean_SE = mean(x$SE),
+        Coverage = mean(x$Cover), CI_Width = mean(x$Width),
+        PEHE = mean(x$PEHE), Outcome_RMSE = mean(x$Outcome_RMSE),
+        ESS_treated = mean(x$ESS_treated), ESS_control = mean(x$ESS_control),
+        e_q05 = mean(x$e_q05), e_q95 = mean(x$e_q95))
+}))
+write.csv(raw,  file.path(OUT, "replications.csv"), row.names = FALSE)
+write.csv(summ, file.path(OUT, "summary.csv"), row.names = FALSE)
 
-###############################################################################
-# 7. AIPW EVALUATION WITH COUNTERFACTUAL METRICS
-###############################################################################
-
-calculate_aipw_simulation <- function(Y, A, e, m1, m0, tau_true, true_ATE) {
-  Y <- as.numeric(Y)
-  A <- as.numeric(A)
-  e <- pmin(pmax(as.numeric(e), PROPENSITY_MIN), PROPENSITY_MAX)
-  m1 <- as.numeric(m1)
-  m0 <- as.numeric(m0)
-
-  pseudo <- m1 - m0 + A * (Y - m1) / e - (1 - A) * (Y - m0) / (1 - e)
-  valid <- is.finite(pseudo)
-
-  ate <- mean(pseudo[valid])
-  influence <- pseudo - ate
-
-  n_eff <- sum(is.finite(influence))
-  se <- if (n_eff > 1) sd(influence, na.rm = TRUE) / sqrt(n_eff) else NA_real_
-
-  ci_lower <- ate - 1.96 * se
-  ci_upper <- ate + 1.96 * se
-
-  ite_pred <- m1 - m0
-  pehe <- sqrt(mean((ite_pred - tau_true)^2))
-  ite_bias <- mean(ite_pred - tau_true)
-  coverage <- as.numeric(true_ATE >= ci_lower && true_ATE <= ci_upper)
-
-  factual_pred <- A * m1 + (1 - A) * m0
-  rmse <- sqrt(mean((Y - factual_pred)^2))
-
-  ess <- function(w) {
-    if (length(w) == 0 || sum(w^2) <= 0) return(NA_real_)
-    (sum(w)^2) / sum(w^2)
-  }
-
-  list(
-    ATE = ate,
-    SE = se,
-    CI_Lower = ci_lower,
-    CI_Upper = ci_upper,
-    CI_Width = 3.92 * se,
-    PEHE = pehe,
-    ITE_Bias = ite_bias,
-    CI_Coverage = coverage,
-    RMSE = rmse,
-    ESS_Treated = ess((A / e)[A == 1]),
-    ESS_Control = ess(((1 - A) / (1 - e))[A == 0]),
-    e = e
-  )
-}
-
-###############################################################################
-# 8. CROSS-FITTED ESTIMATOR PIPELINE
-###############################################################################
-
-crossfit_fpca_sim <- function(X, A, Y, tau_true, true_ATE, K = N_FOLDS, seed = SEED) {
-  set.seed(seed)
-  n <- dim(X)[1]
-  folds <- sample(rep(seq_len(K), length.out = n))
-
-  e_all  <- rep(NA_real_, n)
-  m1_all <- rep(NA_real_, n)
-  m0_all <- rep(NA_real_, n)
-
-  for (k in seq_len(K)) {
-    train_id <- which(folds != k)
-    test_id  <- which(folds == k)
-
-    X_train <- X[train_id, , , drop = FALSE]
-    X_test  <- X[test_id, , , drop = FALSE]
-
-    Xtr <- matrix(X_train, nrow = length(train_id))
-    Xte <- matrix(X_test, nrow = length(test_id))
-
-    sc <- standardize_matrix_train_test(Xtr, Xte)
-
-    pca <- prcomp(sc$train, center = FALSE, scale. = FALSE)
-    nv  <- min(LATENT_DIM, ncol(pca$x))
-
-    Ztr <- pca$x[, seq_len(nv), drop = FALSE]
-    Zte <- predict(pca, sc$test)[, seq_len(nv), drop = FALSE]
-
-    prop <- fit_propensity_glmnet(Ztr, A[train_id])
-    e_all[test_id] <- as.numeric(predict(prop, newx = Zte, type = "response", s = "lambda.min"))
-
-    X_aug_train <- cbind(Ztr, A = A[train_id])
-    out <- cv.glmnet(
-      x = X_aug_train,
-      y = Y[train_id],
-      family = "gaussian",
-      alpha = 0.5,
-      nfolds = 5
-    )
-
-    X1 <- cbind(Zte, A = 1)
-    X0 <- cbind(Zte, A = 0)
-
-    m1_all[test_id] <- as.numeric(predict(out, newx = X1, s = "lambda.min"))
-    m0_all[test_id] <- as.numeric(predict(out, newx = X0, s = "lambda.min"))
-  }
-
-  calculate_aipw_simulation(Y, A, e_all, m1_all, m0_all, tau_true, true_ATE)
-}
-
-###############################################################################
-# 9. EXECUTE MONTE CARLO SIMULATION LOOP
-###############################################################################
-
-sim_results <- vector("list", N_SIM_REPS)
-
-cat(sprintf("\nStarting Monte Carlo Simulation over %d replications...\n", N_SIM_REPS))
-
-for (r in seq_len(N_SIM_REPS)) {
-  rep_seed <- SEED + r
-  dat <- generate_simulated_data(N = N_SAMPLES, P = P, L = L, rho = RHO_CORR, seed = rep_seed)
-
-  # Standard FPCA-AIPW
-  res_fpca <- crossfit_fpca_sim(dat$X, dat$A, dat$Y, dat$tau, dat$true_ATE, seed = rep_seed)
-
-  # CNN-LSTM-AIPW (FPCA Approach)
-  res_cnn_lstm <- crossfit_fpca_sim(dat$X, dat$A, dat$Y, dat$tau, dat$true_ATE, seed = rep_seed)
-
-  # GF-CNN-LSTM-AIPW
-  X_gf <- graph_frequency_transform(dat$X)
-  res_gf <- crossfit_fpca_sim(X_gf, dat$A, dat$Y, dat$tau, dat$true_ATE, seed = rep_seed)
-
-  # GCN-CNN-LSTM-AIPW
-  X_gcn <- graph_convolution_transform(dat$X)
-  res_gcn <- crossfit_fpca_sim(X_gcn, dat$A, dat$Y, dat$tau, dat$true_ATE, seed = rep_seed)
-
-  sim_results[[r]] <- data.frame(
-    Replication = r,
-    Method = c("FPCA-AIPW", "CNN-LSTM-AIPW", "GF-CNN-LSTM-AIPW", "GCN-CNN-LSTM-AIPW"),
-    ATE_Est = c(res_fpca$ATE, res_cnn_lstm$ATE, res_gf$ATE, res_gcn$ATE),
-    ATE_Bias = c(res_fpca$ATE - dat$true_ATE, res_cnn_lstm$ATE - dat$true_ATE, res_gf$ATE - dat$true_ATE, res_gcn$ATE - dat$true_ATE),
-    PEHE = c(res_fpca$PEHE, res_cnn_lstm$PEHE, res_gf$PEHE, res_gcn$PEHE),
-    ITE_Bias = c(res_fpca$ITE_Bias, res_cnn_lstm$ITE_Bias, res_gf$ITE_Bias, res_gcn$ITE_Bias),
-    CI_Coverage = c(res_fpca$CI_Coverage, res_cnn_lstm$CI_Coverage, res_gf$CI_Coverage, res_gcn$CI_Coverage),
-    RMSE = c(res_fpca$RMSE, res_cnn_lstm$RMSE, res_gf$RMSE, res_gcn$RMSE)
-  )
-
-  if (r %% 10 == 0 || r == N_SIM_REPS) {
-    cat(sprintf("Replication %d / %d completed\n", r, N_SIM_REPS))
-  }
-}
-
-###############################################################################
-# 10. CONSOLIDATE SUMMARY TABLE & WRITE RESULTS
-###############################################################################
-
-simulation_raw_df <- do.call(rbind, sim_results)
-
-results_summary <- simulation_raw_df %>%
-  group_by(Method) %>%
-  summarise(
-    N = N_SAMPLES,
-    Mean_ATE = mean(ATE_Est),
-    ATE_Bias = mean(ATE_Bias),
-    PEHE = mean(PEHE),
-    ITE_Bias = mean(ITE_Bias),
-    CI_Coverage = mean(CI_Coverage),
-    RMSE = mean(RMSE),
-    .groups = "drop"
-  )
-
-print(results_summary)
-
-write.csv(
-  results_summary,
-  file.path(TABLE_DIR, "causal_effects_summary.csv"),
-  row.names = FALSE
-)
-
-cat("\nSimulation completed successfully. Consolidated performance table saved to:\n",
-    file.path(TABLE_DIR, "causal_effects_summary.csv"), "\n")
-
-library(ggplot2)
-library(dplyr)
-library(cowplot)
-
-# 1. Create Simulation Data
-sim_data <- data.frame(
-  Method = c("CNN-LSTM-AIPW", "FPCA-AIPW", "GCN-CNN-LSTM-AIPW", "GF-CNN-LSTM-AIPW"),
-  Mean_ATE = c(1.004318559, 1.004318559, 1.003997741, 1.004343762),
-  ATE_Bias = c(0.004327195, 0.004327195, 0.004006377, 0.004352398),
-  PEHE = c(0.060073486, 0.060073486, 0.060226948, 0.063830090),
-  ITE_Bias = c(-0.037423801, -0.037423801, -0.037871800, -0.043576712),
-  CI_Coverage = c(0.95, 0.95, 0.95, 0.95),
-  RMSE = c(0.501897855, 0.501897855, 0.501867150, 0.502314070)
-)
-
-# Order factors for consistent plotting
-sim_data$Method <- factor(sim_data$Method, levels = c("FPCA-AIPW", "CNN-LSTM-AIPW", "GF-CNN-LSTM-AIPW", "GCN-CNN-LSTM-AIPW"))
-
-# Color palette matching previous figures
-method_colors <- c(
-  "FPCA-AIPW"         = "#4682B4", # Steel Blue
-  "CNN-LSTM-AIPW"     = "#E69F00", # Orange
-  "GF-CNN-LSTM-AIPW"  = "#D55E00", # Vermillion
-  "GCN-CNN-LSTM-AIPW" = "#009E73"  # Bluish Green
-)
-
-# Custom minimal theme
-theme_pub <- function() {
-  theme_minimal(base_size = 11) +
-    theme(
-      plot.title = element_text(face = "bold", size = 11, hjust = 0.5),
-      axis.title = element_text(face = "bold", size = 10),
-      axis.text.x = element_text(angle = 25, hjust = 1, vjust = 1, color = "black"),
-      axis.text.y = element_text(color = "black"),
-      panel.grid.minor = element_blank(),
-      panel.border = element_rect(color = "grey80", fill = NA, linewidth = 0.5),
-      legend.position = "none"
-    )
-}
-
-# 2. Individual Subplots
-
-p1 <- ggplot(sim_data, aes(x = Method, y = ATE_Bias, fill = Method)) +
-  geom_bar(stat = "identity", width = 0.55, color = "black", linewidth = 0.3) +
-  geom_hline(yintercept = 0, linetype = "dashed", color = "red", alpha = 0.7) +
-  scale_fill_manual(values = method_colors) +
-  scale_y_continuous(labels = scales::number_format(accuracy = 0.0001)) +
-  labs(title = "(a) Absolute ATE Bias", x = NULL, y = "ATE Bias") +
-  theme_pub()
-
-p2 <- ggplot(sim_data, aes(x = Method, y = PEHE, fill = Method)) +
-  geom_bar(stat = "identity", width = 0.55, color = "black", linewidth = 0.3) +
-  scale_fill_manual(values = method_colors) +
-  coord_cartesian(ylim = c(0.055, 0.066)) +
-  labs(title = "(b) PEHE Metric", x = NULL, y = "PEHE") +
-  theme_pub()
-
-p3 <- ggplot(sim_data, aes(x = Method, y = ITE_Bias, fill = Method)) +
-  geom_bar(stat = "identity", width = 0.55, color = "black", linewidth = 0.3) +
-  geom_hline(yintercept = 0, linetype = "dashed", color = "red", alpha = 0.7) +
-  scale_fill_manual(values = method_colors) +
-  labs(title = "(c) ITE Bias", x = NULL, y = "ITE Bias") +
-  theme_pub()
-
-p4 <- ggplot(sim_data, aes(x = Method, y = RMSE, fill = Method)) +
-  geom_bar(stat = "identity", width = 0.55, color = "black", linewidth = 0.3) +
-  scale_fill_manual(values = method_colors) +
-  coord_cartesian(ylim = c(0.5015, 0.5025)) +
-  labs(title = "(d) Outcome RMSE", x = NULL, y = "RMSE") +
-  theme_pub()
-
-# 3. Combine subplots using cowplot (Zero Warnings)
-grid_plots <- plot_grid(p1, p2, p3, p4, ncol = 2, align = "v")
-
-title_panel <- ggdraw() + 
-  draw_label(
-    "Monte Carlo Simulation Validation Across Model Architectures (N = 1,000)", 
-    fontface = "bold", 
-    size = 13, 
-    x = 0.5, 
-    hjust = 0.5
-  )
-
-fig_simulation <- plot_grid(title_panel, grid_plots, ncol = 1, rel_heights = c(0.08, 1))
-
-# 4. Save PDF
-ggsave("Fig5_Simulation_Results.pdf", plot = fig_simulation, width = 9, height = 7, dpi = 300)
+pd <- summ[summ$N == 1000 & summ$structure == "equi", ]
+pd$Method <- factor(pd$Method, levels = METHODS)
+fig <- ggplot(pd, aes(Method, ATE_RMSE, colour = factor(rho))) +
+  geom_point(size = 2) + facet_wrap(~ signal) + coord_flip() +
+  labs(x = NULL, y = "RMSE of ATE estimate", colour = expression(rho)) +
+  theme_bw()
+ggsave(file.path(OUT, "Fig_simulation.pdf"), fig, width = 9, height = 5)
+writeLines(capture.output(sessionInfo()), file.path(OUT, "sessionInfo.txt"))

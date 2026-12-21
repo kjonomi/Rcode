@@ -1,0 +1,624 @@
+###############################################################################
+# CAUSAL INFERENCE FOR ROBOTIC GRASPING
+# Adaptive Causal-Physics Controller with Safety-Constrained Grip-Force Selection
+#
+# Controllers:
+#   1. Fixed                  : fixed-force benchmark
+#   2. Causal-only            : static causal-model policy at initial friction
+#   3. Physics-only (oracle)  : uses true friction; benchmark only
+#   4. Adaptive causal-physics: online friction estimate + causal risk bound
+#
+# Scenarios: Abrupt, Gradual, Recovery
+# Actuator capacities: 80, 120, 150 N
+#
+# Statistical conventions:
+#   - One-sided 95% upper risk bounds use qnorm(0.95).
+#   - Reported confidence intervals are two-sided 95% t intervals across
+#     independent replications (not across individual time steps).
+#   - Common random numbers are used across controller/design comparisons.
+###############################################################################
+
+# 0. PACKAGES AND VALIDATION ---------------------------------------------------
+required_packages <- c("ggplot2", "dplyr", "tidyr", "patchwork")
+missing_packages <- required_packages[
+  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+if (length(missing_packages)) {
+  stop("Install the following packages first: ",
+       paste(missing_packages, collapse = ", "))
+}
+suppressPackageStartupMessages({
+  library(ggplot2)
+  library(dplyr)
+  library(tidyr)
+  library(patchwork)
+})
+
+# 1. GLOBAL SETTINGS -----------------------------------------------------------
+SEED    <- 20261221L
+N_TRAIN <- 5000L
+N_REP   <- 100L
+T_STEPS <- 60L
+
+DELTA       <- 0.10
+Z_UCB       <- qnorm(0.95)       # one-sided 95% safety bound
+CI_LEVEL    <- 0.95
+
+FORCE_MIN        <- 5
+FORCE_MAX_VALUES <- c(80, 120, 150)
+FORCE_STEP       <- 0.5
+FIXED_FORCE      <- 42.275
+
+TRUE_MASS  <- 1.5
+MU_INITIAL <- 0.75
+MU_LOW     <- 0.30
+TACTILE_SD <- 0.04
+ALPHA      <- 0.35
+
+SCENARIOS <- c("Abrupt", "Gradual", "Recovery")
+CONTROLLERS <- c("Fixed", "Causal-only", "Physics-only",
+                 "Adaptive causal-physics")
+
+OUTPUT_DIR <- "Robotic_Grasping_Results_Improved"
+dir.create(OUTPUT_DIR, recursive = TRUE, showWarnings = FALSE)
+
+stopifnot(
+  N_TRAIN >= 100L, N_REP >= 2L, T_STEPS >= 2L,
+  DELTA > 0, DELTA < 1,
+  ALPHA > 0, ALPHA <= 1,
+  all(FORCE_MAX_VALUES > FORCE_MIN),
+  FORCE_STEP > 0,
+  TACTILE_SD > 0
+)
+
+save_csv <- function(x, filename) {
+  write.csv(x, file.path(OUTPUT_DIR, filename), row.names = FALSE,
+            na = "")
+}
+safe_mean <- function(x) {
+  if (!length(x) || all(is.na(x))) NA_real_ else mean(x, na.rm = TRUE)
+}
+safe_sd <- function(x) {
+  x <- x[is.finite(x)]
+  if (length(x) < 2L) NA_real_ else sd(x)
+}
+
+# Keep the master seed for training-data generation. Each replication below
+# receives its own deterministic seed, shared across the experimental design.
+set.seed(SEED)
+
+# 2. TRUE STRUCTURAL CAUSAL MODEL ---------------------------------------------
+# logit P(Slip=1 | do(force), friction, mass)
+true_slip_probability <- function(force, friction, mass) {
+  plogis(5.0 * mass - 0.35 * force * friction + 0.5)
+}
+
+required_force <- function(mass, friction, delta = DELTA) {
+  if (any(friction <= 0) || any(delta <= 0 | delta >= 1)) {
+    stop("Friction must be positive and delta must be between zero and one.")
+  }
+  (5.0 * mass + 0.5 - qlogis(delta)) / (0.35 * friction)
+}
+
+# 3. TRAINING DATA AND CAUSAL MODEL -------------------------------------------
+simulate_training_data <- function(n = N_TRAIN) {
+  friction <- runif(n, 0.20, 1.00)
+  mass <- pmax(rnorm(n, mean = TRUE_MASS, sd = 0.5), 0.2)
+  grip_force <- pmin(pmax(10 + 8 * mass + rnorm(n, 0, 25), 5), 150)
+  slip_probability <- true_slip_probability(grip_force, friction, mass)
+  slip <- rbinom(n, size = 1, prob = slip_probability)
+  data.frame(mass, friction, grip_force, slip, slip_probability)
+}
+
+training_data <- simulate_training_data()
+causal_model <- glm(
+  slip ~ grip_force * friction + mass,
+  data = training_data,
+  family = binomial(link = "logit"),
+  control = glm.control(maxit = 100)
+)
+if (!isTRUE(causal_model$converged)) {
+  stop("The causal logistic model did not converge.")
+}
+if (anyNA(coef(causal_model)) || any(!is.finite(vcov(causal_model)))) {
+  stop("The fitted causal model has aliased or non-finite coefficients.")
+}
+
+model_params <- list(
+  beta = coef(causal_model),
+  vcov = vcov(causal_model),
+  formula = formula(causal_model)
+)
+FORCE_SUPPORT <- unname(quantile(training_data$grip_force, 0.99,
+                                 na.rm = TRUE))
+
+cat("\nTraining model summary:\n")
+print(summary(causal_model))
+cat(sprintf("\n99th percentile of training force: %.2f N\n", FORCE_SUPPORT))
+
+# 4. FORCE-SELECTION FUNCTIONS -------------------------------------------------
+FORCE_GRIDS <- setNames(
+  lapply(FORCE_MAX_VALUES, function(fmax) {
+    seq(FORCE_MIN, fmax, by = FORCE_STEP)
+  }),
+  as.character(FORCE_MAX_VALUES)
+)
+
+choose_force <- function(force_grid, risk, delta = DELTA) {
+  if (length(force_grid) != length(risk) || any(!is.finite(risk))) {
+    stop("Invalid force grid or non-finite risk values.")
+  }
+  feasible_index <- which(risk <= delta)
+  selected_index <- if (length(feasible_index)) {
+    feasible_index[1L]             # minimum force satisfying the constraint
+  } else {
+    which.min(risk)                # least-risk fallback if infeasible
+  }
+  list(
+    force = force_grid[selected_index],
+    risk = risk[selected_index],
+    feasible = length(feasible_index) > 0L
+  )
+}
+
+# Use model.matrix() to preserve the fitted model's exact coefficient ordering.
+# The upper bound is formed on the linear-predictor scale and transformed by
+# the monotone inverse-logit function.
+select_causal_force <- function(params, mass, friction_lower, force_grid) {
+  newdata <- data.frame(
+    grip_force = force_grid,
+    friction = rep(friction_lower, length(force_grid)),
+    mass = rep(mass, length(force_grid))
+  )
+  X <- model.matrix(~ grip_force * friction + mass, data = newdata)
+  X <- X[, names(params$beta), drop = FALSE]
+  eta <- drop(X %*% params$beta)
+  variance_eta <- rowSums((X %*% params$vcov) * X)
+  se_eta <- sqrt(pmax(variance_eta, 0))
+  upper_risk <- plogis(eta + Z_UCB * se_eta)
+  choose_force(force_grid, upper_risk)
+}
+
+select_physics_force <- function(mass, friction, force_grid) {
+  # Oracle benchmark: uses the true physical friction coefficient.
+  risk <- true_slip_probability(force_grid, friction, mass)
+  choose_force(force_grid, risk)
+}
+
+# 5. FRICTION SCENARIOS --------------------------------------------------------
+generate_friction_path <- function(scenario, T = T_STEPS) {
+  t <- seq_len(T)
+  path <- switch(
+    scenario,
+    Abrupt = ifelse(t >= 25, MU_LOW, MU_INITIAL),
+    Gradual = approx(
+      x = c(1, 15, 40, max(T, 41)),
+      y = c(MU_INITIAL, MU_INITIAL, MU_LOW, MU_LOW),
+      xout = t, rule = 2
+    )$y,
+    Recovery = ifelse(t >= 20 & t < 40, MU_LOW, MU_INITIAL),
+    stop("Unknown friction scenario: ", scenario)
+  )
+  as.numeric(path)
+}
+
+# 6. ONLINE FRICTION ESTIMATION ------------------------------------------------
+# EWMA state variance is propagated recursively. The initial variance is set to
+# the stationary EWMA variance, yielding a conservative initial lower bound.
+update_friction_estimate <- function(mu_hat, mu_variance, measurement) {
+  mu_hat_new <- (1 - ALPHA) * mu_hat + ALPHA * measurement
+  mu_variance_new <- (1 - ALPHA)^2 * mu_variance +
+    ALPHA^2 * TACTILE_SD^2
+  list(estimate = mu_hat_new, variance = mu_variance_new)
+}
+
+# 7. SINGLE REPLICATION --------------------------------------------------------
+run_grasp_experiment <- function(rep_id, scenario, force_max, params,
+                                 T = T_STEPS) {
+  # Identical sensor-noise and uniform streams are reused across scenarios and
+  # actuator capacities for a given replication (common random numbers).
+  set.seed(SEED + as.integer(rep_id))
+  sensor_noise <- rnorm(T, mean = 0, sd = TACTILE_SD)
+  slip_uniform <- runif(T)
+
+  true_mu <- generate_friction_path(scenario, T)
+  force_grid <- FORCE_GRIDS[[as.character(force_max)]]
+  if (is.null(force_grid)) stop("Missing force grid for capacity ", force_max)
+
+  mu_hat <- MU_INITIAL
+  mu_variance <- TACTILE_SD^2 * ALPHA / (2 - ALPHA)
+
+  # Static causal-only policy: evaluated at the initial friction level.
+  causal <- select_causal_force(params, TRUE_MASS, MU_INITIAL, force_grid)
+
+  output <- vector("list", T)
+  for (tt in seq_len(T)) {
+    measurement <- min(1.20, max(0.05, true_mu[tt] + sensor_noise[tt]))
+    friction_state <- update_friction_estimate(mu_hat, mu_variance,
+                                               measurement)
+    mu_hat <- friction_state$estimate
+    mu_variance <- friction_state$variance
+    mu_lower <- max(0.10, mu_hat - Z_UCB * sqrt(mu_variance))
+
+    physics <- select_physics_force(TRUE_MASS, true_mu[tt], force_grid)
+    adaptive <- select_causal_force(params, TRUE_MASS, mu_lower, force_grid)
+
+    selected_force <- c(
+      min(FIXED_FORCE, force_max),
+      causal$force,
+      physics$force,
+      adaptive$force
+    )
+    actual_risk <- true_slip_probability(selected_force, true_mu[tt],
+                                         TRUE_MASS)
+    observed_slip <- as.integer(slip_uniform[tt] < actual_risk)
+
+    output[[tt]] <- data.frame(
+      replication = rep_id,
+      time = tt,
+      scenario = scenario,
+      force_max = force_max,
+      controller = CONTROLLERS,
+      true_friction = true_mu[tt],
+      estimated_friction = mu_hat,
+      friction_lower_bound = mu_lower,
+      force = selected_force,
+      true_slip_probability = actual_risk,
+      observed_slip = observed_slip,
+      policy_risk_estimate = c(NA_real_, causal$risk,
+                               physics$risk, adaptive$risk),
+      selection_feasible = c(NA, causal$feasible,
+                             physics$feasible, adaptive$feasible),
+      safety_violation = actual_risk > DELTA,
+      extrapolated = selected_force > FORCE_SUPPORT,
+      friction_squared_error = (mu_hat - true_mu[tt])^2
+    )
+  }
+  bind_rows(output)
+}
+
+# 8. FULL SIMULATION -----------------------------------------------------------
+design <- expand.grid(
+  rep_id = seq_len(N_REP),
+  scenario = SCENARIOS,
+  force_max = FORCE_MAX_VALUES,
+  KEEP.OUT.ATTRS = FALSE,
+  stringsAsFactors = FALSE
+)
+
+cat("\nRunning ", nrow(design), " design cells (", N_REP,
+    " replications per scenario-capacity combination)...\n", sep = "")
+start_time <- proc.time()
+result_list <- Map(
+  function(r, s, f) run_grasp_experiment(
+    rep_id = r, scenario = s, force_max = f, params = model_params
+  ),
+  design$rep_id, design$scenario, design$force_max
+)
+results <- bind_rows(result_list) %>%
+  mutate(
+    controller = factor(controller, levels = CONTROLLERS),
+    scenario = factor(scenario, levels = SCENARIOS)
+  )
+
+elapsed_seconds <- unname((proc.time() - start_time)[["elapsed"]])
+cat(sprintf("Simulation finished in %.2f seconds.\n", elapsed_seconds))
+save_csv(results, "all_simulation_results.csv")
+
+# 9. PERFORMANCE SUMMARIES -----------------------------------------------------
+summarise_performance <- function(data, ...) {
+  data %>%
+    group_by(...) %>%
+    summarise(
+      n_time_steps = n(),
+      mean_slip_probability = mean(true_slip_probability),
+      observed_slip_rate = mean(observed_slip),
+      mean_grip_force = mean(force),
+      grip_force_sd = sd(force),
+      safety_violation_rate = mean(safety_violation),
+      friction_estimation_mse = mean(friction_squared_error),
+      mean_policy_risk_estimate = safe_mean(policy_risk_estimate),
+      feasible_action_rate = safe_mean(as.numeric(selection_feasible)),
+      extrapolated_action_rate = mean(extrapolated),
+      .groups = "drop"
+    ) %>%
+    mutate(
+      friction_estimation_rmse = sqrt(friction_estimation_mse),
+      infeasible_action_rate = ifelse(
+        is.na(feasible_action_rate), NA_real_, 1 - feasible_action_rate
+      )
+    )
+}
+
+summary_results <- summarise_performance(
+  results, force_max, scenario, controller
+)
+save_csv(summary_results, "performance_summary.csv")
+cat("\nPerformance summary:\n")
+print(as.data.frame(summary_results))
+
+post_shift_summary <- results %>%
+  filter(scenario == "Abrupt", time >= 25) %>%
+  summarise_performance(force_max, controller)
+save_csv(post_shift_summary, "abrupt_post_shift_summary.csv")
+
+# 10. REPLICATION-LEVEL CONFIDENCE INTERVALS ----------------------------------
+# First aggregate within each independent replication, then calculate t-based
+# intervals across replications. This avoids pseudo-replication over time steps.
+ci_metrics <- c("true_slip_probability", "observed_slip", "force",
+                "safety_violation", "friction_squared_error", "extrapolated")
+replication_metrics <- results %>%
+  group_by(force_max, scenario, controller, replication) %>%
+  summarise(
+    across(all_of(ci_metrics), ~ mean(as.numeric(.x), na.rm = TRUE)),
+    .groups = "drop"
+  )
+
+ci_results <- replication_metrics %>%
+  pivot_longer(
+    cols = all_of(ci_metrics),
+    names_to = "metric", values_to = "replication_value"
+  ) %>%
+  group_by(force_max, scenario, controller, metric) %>%
+  summarise(
+    n_rep = sum(is.finite(replication_value)),
+    estimate = mean(replication_value, na.rm = TRUE),
+    standard_error = sd(replication_value, na.rm = TRUE) / sqrt(n_rep),
+    critical_value = ifelse(n_rep > 1L,
+                            qt(1 - (1 - CI_LEVEL) / 2, df = n_rep - 1L),
+                            NA_real_),
+    half_width = critical_value * standard_error,
+    .groups = "drop"
+  ) %>%
+  transmute(
+    force_max, scenario, controller, metric, n_rep,
+    mean = estimate,
+    lower = pmax(ifelse(metric %in% c("true_slip_probability", "observed_slip",
+                                      "safety_violation", "extrapolated"), 0,
+                        -Inf), estimate - half_width),
+    upper = pmin(ifelse(metric %in% c("true_slip_probability", "observed_slip",
+                                      "safety_violation", "extrapolated"), 1,
+                        Inf), estimate + half_width)
+  )
+save_csv(ci_results, "replication_level_confidence_intervals.csv")
+save_csv(replication_metrics, "replication_level_metrics.csv")
+
+# 11. ACTUATOR-CAPACITY ANALYSIS -----------------------------------------------
+theoretical_capacity <- data.frame(
+  friction = c(0.75, 0.60, 0.45, 0.30)
+) %>%
+  mutate(required_force = required_force(TRUE_MASS, friction, DELTA))
+for (fmax in FORCE_MAX_VALUES) {
+  theoretical_capacity[[paste0("feasible_at_", fmax, "N")]] <-
+    theoretical_capacity$required_force <= fmax
+}
+save_csv(theoretical_capacity, "theoretical_actuator_capacity.csv")
+
+# 12. TRAINING-MODEL DIAGNOSTICS ----------------------------------------------
+training_predicted <- predict(causal_model, type = "response")
+training_true <- training_data$slip_probability
+training_diagnostics <- data.frame(
+  observed_slip_rate = mean(training_data$slip),
+  mean_predicted_probability = mean(training_predicted),
+  mean_true_probability = mean(training_true),
+  brier_score_vs_generated_probability = mean((training_predicted -
+                                                 training_true)^2),
+  prediction_rmse_vs_generated_probability = sqrt(mean((training_predicted -
+                                                          training_true)^2)),
+  log_loss_observed = -mean(
+    training_data$slip * log(pmax(training_predicted, 1e-12)) +
+      (1 - training_data$slip) * log(pmax(1 - training_predicted, 1e-12))
+  ),
+  model_converged = causal_model$converged,
+  force_support_q99 = FORCE_SUPPORT
+)
+save_csv(training_diagnostics, "training_model_diagnostics.csv")
+save_csv(
+  data.frame(term = names(coef(causal_model)),
+             estimate = unname(coef(causal_model)),
+             standard_error = sqrt(diag(vcov(causal_model)))),
+  "causal_model_coefficients.csv"
+)
+
+# Decile calibration table compares predicted and observed event frequencies.
+calibration_data <- training_data %>%
+  mutate(predicted_probability = training_predicted,
+         probability_decile = ntile(predicted_probability, 10L)) %>%
+  group_by(probability_decile) %>%
+  summarise(
+    n = n(),
+    mean_predicted_probability = mean(predicted_probability),
+    observed_slip_rate = mean(slip),
+    mean_generated_probability = mean(slip_probability),
+    .groups = "drop"
+  )
+save_csv(calibration_data, "training_calibration_by_decile.csv")
+
+# 13. RISK AND EXTRAPOLATION DIAGNOSTICS ---------------------------------------
+risk_diagnostics <- results %>%
+  group_by(force_max, scenario, controller) %>%
+  summarise(
+    risk_above_target = mean(safety_violation),
+    average_true_risk = mean(true_slip_probability),
+    average_observed_slip = mean(observed_slip),
+    average_force = mean(force),
+    extrapolation_rate = mean(extrapolated),
+    infeasible_selection_rate = ifelse(
+      all(is.na(selection_feasible)), NA_real_,
+      mean(!selection_feasible, na.rm = TRUE)
+    ),
+    .groups = "drop"
+  )
+save_csv(risk_diagnostics, "risk_diagnostics.csv")
+
+# 14. FIGURE 1: ABRUPT SHIFT, 120 N --------------------------------------------
+figure_data <- results %>%
+  filter(scenario == "Abrupt", force_max == 120) %>%
+  group_by(time, controller) %>%
+  summarise(
+    mean_risk = mean(true_slip_probability),
+    risk_se = sd(true_slip_probability) / sqrt(n()),
+    mean_force = mean(force),
+    mean_mu_hat = mean(estimated_friction),
+    mean_mu_true = mean(true_friction),
+    violation_rate = mean(safety_violation),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    risk_lower = pmax(0, mean_risk - Z_UCB * risk_se),
+    risk_upper = pmin(1, mean_risk + Z_UCB * risk_se)
+  )
+
+controller_colors <- setNames(
+  c("#666666", "#D55E00", "#0072B2", "#009E73"), CONTROLLERS
+)
+panel_theme <- theme_bw() + theme(
+  legend.position = "bottom",
+  plot.title = element_text(face = "bold", size = 11)
+)
+
+controller_panel <- function(y, panel_title, ylab) {
+  ggplot(figure_data, aes(x = time, y = .data[[y]], color = controller)) +
+    geom_line(linewidth = 0.85) +
+    geom_vline(xintercept = 25, linetype = "dotted") +
+    scale_color_manual(values = controller_colors, drop = FALSE) +
+    labs(title = panel_title, x = "Time step", y = ylab,
+         color = "Controller") +
+    panel_theme
+}
+
+p1 <- ggplot(figure_data, aes(time, mean_risk, color = controller,
+                              fill = controller)) +
+  geom_ribbon(aes(ymin = risk_lower, ymax = risk_upper),
+              alpha = 0.12, color = NA) +
+  geom_line(linewidth = 0.85) +
+  geom_vline(xintercept = 25, linetype = "dotted") +
+  geom_hline(yintercept = DELTA, linetype = "dashed") +
+  scale_color_manual(values = controller_colors, drop = FALSE) +
+  scale_fill_manual(values = controller_colors, guide = "none") +
+  coord_cartesian(ylim = c(0, 1)) +
+  labs(title = "(A) True slip probability", x = "Time step",
+       y = "Slip probability", color = "Controller") + panel_theme
+
+p2 <- controller_panel("mean_force", "(B) Grip-force adaptation",
+                       "Grip force (N)")
+
+friction_data <- figure_data %>%
+  distinct(time, mean_mu_true, mean_mu_hat) %>%
+  pivot_longer(
+    cols = c(mean_mu_true, mean_mu_hat),
+    names_to = "type", values_to = "friction"
+  ) %>%
+  mutate(type = factor(type,
+                       levels = c("mean_mu_true", "mean_mu_hat"),
+                       labels = c("True friction", "Estimated friction")))
+
+p3 <- ggplot(friction_data, aes(time, friction, color = type)) +
+  geom_line(linewidth = 0.95) +
+  geom_vline(xintercept = 25, linetype = "dotted") +
+  labs(title = "(C) Online friction estimation", x = "Time step",
+       y = "Friction coefficient", color = NULL) + panel_theme
+
+p4 <- controller_panel("violation_rate", "(D) Physical safety violation rate",
+                       "Violation rate") + coord_cartesian(ylim = c(0, 1))
+
+figure1 <- ((p1 | p2) / (p3 | p4)) +
+  plot_layout(guides = "collect") +
+  plot_annotation(
+    title = paste0("Adaptive Causal-Physics Robotic Grasping Controller\n",
+                   "Abrupt Friction Deterioration: Maximum Force = 120 N"),
+    theme = theme(plot.title = element_text(face = "bold", size = 13,
+                                            hjust = 0.5),
+                  legend.position = "bottom")
+  )
+
+for (extension in c("png", "pdf")) {
+  ggsave(
+    filename = file.path(OUTPUT_DIR,
+                         paste0("Figure1_Adaptive_Causal_Physics.", extension)),
+    plot = figure1, width = 13, height = 9, dpi = 300
+  )
+}
+
+# 15. FIGURE 2: ACTUATOR-CAPACITY SENSITIVITY -------------------------------
+p_capacity <- summary_results %>%
+  mutate(force_max = factor(force_max, levels = FORCE_MAX_VALUES)) %>%
+  ggplot(aes(force_max, mean_slip_probability,
+             color = controller, group = controller)) +
+  geom_line(linewidth = 0.85) +
+  geom_point(size = 2) +
+  geom_hline(yintercept = DELTA, linetype = "dashed") +
+  facet_wrap(~ scenario) +
+  scale_color_manual(values = controller_colors, drop = FALSE) +
+  labs(title = "Actuator-capacity sensitivity analysis",
+       x = "Maximum actuator force (N)",
+       y = "Mean true slip probability", color = "Controller") +
+  theme_bw() +
+  theme(legend.position = "bottom",
+        plot.title = element_text(face = "bold", hjust = 0.5))
+
+ggsave(file.path(OUTPUT_DIR, "Figure2_Actuator_Capacity_Sensitivity.png"),
+       p_capacity, width = 11, height = 6, dpi = 300)
+ggsave(file.path(OUTPUT_DIR, "Figure2_Actuator_Capacity_Sensitivity.pdf"),
+       p_capacity, width = 11, height = 6)
+
+# 16. REPLICATION-LEVEL CONTROLLER COMPARISONS -------------------------------
+# Paired comparisons use the same replication IDs and common random numbers.
+# The outcome is the within-replication mean true slip probability.
+paired_risk <- replication_metrics %>%
+  select(force_max, scenario, replication, controller,
+         true_slip_probability) %>%
+  pivot_wider(names_from = controller,
+              values_from = true_slip_probability)
+
+comparison_pairs <- list(
+  c("Adaptive causal-physics", "Causal-only"),
+  c("Adaptive causal-physics", "Fixed"),
+  c("Adaptive causal-physics", "Physics-only")
+)
+paired_tests <- bind_rows(lapply(comparison_pairs, function(pair) {
+  x_name <- pair[1]
+  y_name <- pair[2]
+  paired_risk %>%
+    group_by(force_max, scenario) %>%
+    summarise(
+      controller_1 = x_name,
+      controller_2 = y_name,
+      n_pairs = sum(is.finite(.data[[x_name]]) & is.finite(.data[[y_name]])),
+      mean_difference = mean(.data[[x_name]] - .data[[y_name]], na.rm = TRUE),
+      sd_difference = sd(.data[[x_name]] - .data[[y_name]], na.rm = TRUE),
+      p_value = if (n_pairs >= 2L) {
+        tryCatch(t.test(.data[[x_name]], .data[[y_name]], paired = TRUE)$p.value,
+                 error = function(e) NA_real_)
+      } else NA_real_,
+      .groups = "drop"
+    )
+})) %>%
+  group_by(force_max, scenario) %>%
+  mutate(p_value_holm = p.adjust(p_value, method = "holm")) %>%
+  ungroup()
+save_csv(paired_tests, "paired_controller_comparisons.csv")
+
+# 17. REPRODUCIBILITY LOG -------------------------------------------------------
+run_metadata <- data.frame(
+  seed = SEED,
+  training_sample_size = N_TRAIN,
+  replications = N_REP,
+  time_steps = T_STEPS,
+  safety_target = DELTA,
+  one_sided_confidence_level = 0.95,
+  two_sided_ci_level = CI_LEVEL,
+  force_min = FORCE_MIN,
+  force_step = FORCE_STEP,
+  force_capacities = paste(FORCE_MAX_VALUES, collapse = ", "),
+  elapsed_seconds = elapsed_seconds,
+  R_version = R.version.string
+)
+save_csv(run_metadata, "run_metadata.csv")
+writeLines(capture.output(sessionInfo()),
+           file.path(OUTPUT_DIR, "session_info.txt"))
+
+cat("\nSimulation completed. Output directory:\n")
+cat(normalizePath(OUTPUT_DIR), "\n")
+cat("\nGenerated files:\n")
+print(list.files(OUTPUT_DIR))

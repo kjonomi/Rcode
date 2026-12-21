@@ -1,0 +1,396 @@
+set.seed(42)
+
+# Helper: sigmoid function for probabilities
+sigmoid <- function(x) 1 / (1 + exp(-x))
+
+# 1. Define the Structural Causal Model (SCM)
+# Variables:
+#   friction   (U/V): surface friction coefficient (exogenous)
+#   mass       (V):   object mass in kg (confounder)
+#   grip_force (V):   commanded gripper force in Newtons
+#   slip       (V):   binary slippage indicator (1 = slipped, 0 = held)
+#   success    (V):   binary task completion (1 = success, 0 = failed)
+#
+# When do_grip_force is NULL -> observational data P(Y | X)
+# When do_grip_force is numeric -> intervention P(Y | do(grip_force = x))
+simulate_robot_scm <- function(n = 2000, do_grip_force = NULL) {
+  # Exogenous / environmental variables
+  friction <- runif(n, min = 0.2, max = 1.0)
+  mass     <- rnorm(n, mean = 1.5, sd = 0.5)
+  mass     <- pmax(mass, 0.2) # keep mass physically positive
+  
+  # Structural equation for grip_force (broken under do-intervention)
+  if (is.null(do_grip_force)) {
+    # Observational policy reacts to estimated mass + control noise
+    grip_force <- 10 + 8 * mass + rnorm(n, mean = 0, sd = 3)
+  } else {
+    # do(grip_force = x): sever incoming edges from mass
+    grip_force <- rep(do_grip_force, n)
+  }
+  grip_force <- pmax(grip_force, 1)
+  
+  # Structural equation for slip probability
+  # Slip increases with mass, decreases with grip_force * friction
+  effective_hold <- grip_force * friction
+  slip_prob <- sigmoid(5.0 * mass - 0.35 * effective_hold + 0.5)
+  slip <- rbinom(n, size = 1, prob = slip_prob)
+  
+  # Structural equation for task success
+  success_prob <- ifelse(slip == 1, 0.15, 0.92)
+  success <- rbinom(n, size = 1, prob = success_prob)
+  
+  data.frame(
+    friction   = friction,
+    mass       = mass,
+    grip_force = grip_force,
+    slip       = slip,
+    success    = success
+  )
+}
+
+# 2. Generate observational dataset
+obs_data <- simulate_robot_scm(n = 5000)
+
+# 3. Naive observational model (confounded by mass)
+naive_model <- glm(slip ~ grip_force, data = obs_data, family = binomial())
+
+# 4. Adjusted causal model (back-door adjustment controlling for mass & friction)
+causal_model <- glm(slip ~ grip_force + mass + friction, data = obs_data, family = binomial())
+
+# 5. Evaluate P(slip = 1 | do(grip_force = f)) across candidate grip forces
+force_grid <- seq(5, 45, by = 5)
+
+results <- data.frame(
+  grip_force = force_grid,
+  naive_est  = NA_real_,
+  causal_est = NA_real_,
+  true_do    = NA_real_
+)
+
+for (i in seq_along(force_grid)) {
+  f <- force_grid[i]
+  
+  # (a) Naive prediction: ignores confounding
+  results$naive_est[i] <- predict(
+    naive_model,
+    newdata = data.frame(grip_force = f),
+    type = "response"
+  )
+  
+  # (b) Back-door adjustment: E_{mass, friction}[P(slip | grip_force = f, mass, friction)]
+  adj_data <- obs_data
+  adj_data$grip_force <- f
+  results$causal_est[i] <- mean(predict(causal_model, newdata = adj_data, type = "response"))
+  
+  # (c) Ground-truth intervention directly from the SCM
+  int_data <- simulate_robot_scm(n = 5000, do_grip_force = f)
+  results$true_do[i] <- mean(int_data$slip)
+}
+
+print(round(results, 3))
+
+# 6. Select optimal minimum grip force keeping slip risk below 10%
+safe_forces <- results$grip_force[results$causal_est < 0.10]
+if (length(safe_forces) > 0) {
+  cat(sprintf("\nRecommended minimum grip force (do-intervention): %.1f N\n", min(safe_forces)))
+} else {
+  cat("\nNo tested grip force achieved <10% slip risk.\n")
+}
+# install.packages("dagitty")
+library(dagitty)
+
+robot_dag <- dagitty('dag {
+  friction -> slip
+  mass -> grip_force
+  mass -> slip
+  grip_force -> slip
+  slip -> success
+}')
+
+# Automatically find valid adjustment sets for the effect of grip_force on slip
+print(adjustmentSets(robot_dag, exposure = "grip_force", outcome = "slip"))
+
+# Plot DAG
+plot(graphLayout(robot_dag))
+
+# ==============================================================================
+# Publication-Grade SCM Simulation & Back-Door Adjustment for Robotic Grasping
+# Dependencies: ggplot2, dagitty (optional for DAG verification)
+# ==============================================================================
+
+set.seed(42)
+
+# Helper: numerically stable sigmoid
+sigmoid <- function(x) 1 / (1 + exp(-x))
+
+# ------------------------------------------------------------------------------
+# 1. Structural Causal Model (SCM) Definition
+#    V = {friction, mass, grip_force, slip, success}
+#    Supports both observational P(Y | X) and interventional P(Y | do(X = x))
+# ------------------------------------------------------------------------------
+simulate_robot_scm <- function(n = 5000, do_grip_force = NULL,
+                               friction_range = c(0.2, 1.0)) {
+  # Exogenous / environmental variables
+  friction <- runif(n, min = friction_range[1], max = friction_range[2])
+  mass     <- pmax(rnorm(n, mean = 1.5, sd = 0.5), 0.2)
+  
+  # Structural equation for grip_force (severed under do-intervention)
+  if (is.null(do_grip_force)) {
+    # Observational policy reacts to object mass + actuation noise
+    grip_force <- 10 + 8 * mass + rnorm(n, mean = 0, sd = 3)
+  } else {
+    # do(grip_force = f): removes incoming causal edge mass -> grip_force
+    grip_force <- rep(do_grip_force, n)
+  }
+  grip_force <- pmax(grip_force, 1)
+  
+  # Structural equation for slip probability (multiplicative physics interaction)
+  effective_hold <- grip_force * friction
+  slip_logit     <- 5.0 * mass - 0.35 * effective_hold + 0.5
+  slip           <- rbinom(n, size = 1, prob = sigmoid(slip_logit))
+  
+  # Structural equation for task success
+  success_prob <- ifelse(slip == 1, 0.15, 0.92)
+  success      <- rbinom(n, size = 1, prob = success_prob)
+  
+  data.frame(friction, mass, grip_force, slip, success)
+}
+
+# ------------------------------------------------------------------------------
+# 2. Generate Observational Dataset & Fit Models
+# ------------------------------------------------------------------------------
+N_obs    <- 5000
+obs_data <- simulate_robot_scm(n = N_obs)
+
+# (a) Naive observational model (confounded by mass)
+naive_model <- glm(slip ~ grip_force, data = obs_data, family = binomial())
+
+# (b) Additive causal model (adjusted for confounders, misses interaction)
+causal_additive <- glm(
+  slip ~ grip_force + mass + friction,
+  data = obs_data, family = binomial()
+)
+
+# (c) Correctly specified causal model (includes grip_force * friction)
+causal_interaction <- glm(
+  slip ~ grip_force * friction + mass,
+  data = obs_data, family = binomial()
+)
+
+# ------------------------------------------------------------------------------
+# 3. Back-Door Adjustment + Ground-Truth do-Intervention Evaluation
+# ------------------------------------------------------------------------------
+force_grid <- seq(5, 45, by = 5)
+n_int      <- 20000 # large sample for low-variance ground truth
+
+evaluate_estimators <- function(data, grid, n_truth = n_int) {
+  m_naive <- glm(slip ~ grip_force, data = data, family = binomial())
+  m_add   <- glm(slip ~ grip_force + mass + friction, data = data, family = binomial())
+  m_int   <- glm(slip ~ grip_force * friction + mass, data = data, family = binomial())
+  
+  out <- data.frame(
+    grip_force   = grid,
+    naive_est    = NA_real_,
+    causal_add   = NA_real_,
+    causal_inter = NA_real_,
+    true_do      = NA_real_
+  )
+  
+  for (i in seq_along(grid)) {
+    f <- grid[i]
+    adj_df <- data
+    adj_df$grip_force <- f
+    
+    out$naive_est[i]    <- predict(m_naive, newdata = data.frame(grip_force = f), type = "response")
+    out$causal_add[i]   <- mean(predict(m_add, newdata = adj_df, type = "response"))
+    out$causal_inter[i] <- mean(predict(m_int, newdata = adj_df, type = "response"))
+    
+    if (!is.null(n_truth)) {
+      int_df <- simulate_robot_scm(n = n_truth, do_grip_force = f)
+      out$true_do[i] <- mean(int_df$slip)
+    }
+  }
+  out
+}
+
+results <- evaluate_estimators(obs_data, force_grid, n_truth = n_int)
+
+# ------------------------------------------------------------------------------
+# 4. Nonparametric Bootstrap 95% Confidence Intervals (B = 200)
+# ------------------------------------------------------------------------------
+B <- 200
+boot_inter <- matrix(NA_real_, nrow = B, ncol = length(force_grid))
+boot_naive <- matrix(NA_real_, nrow = B, ncol = length(force_grid))
+
+for (b in seq_len(B)) {
+  idx <- sample.int(N_obs, size = N_obs, replace = TRUE)
+  res_b <- evaluate_estimators(obs_data[idx, ], force_grid, n_truth = NULL)
+  boot_inter[b, ] <- res_b$causal_inter
+  boot_naive[b, ] <- res_b$naive_est
+}
+
+results$inter_lo <- apply(boot_inter, 2, quantile, probs = 0.025)
+results$inter_hi <- apply(boot_inter, 2, quantile, probs = 0.975)
+results$naive_lo <- apply(boot_naive, 2, quantile, probs = 0.025)
+results$naive_hi <- apply(boot_naive, 2, quantile, probs = 0.975)
+
+# ------------------------------------------------------------------------------
+# 5. Summary Table & Quantitative Error Metrics (for Paper Results Section)
+# ------------------------------------------------------------------------------
+mae  <- function(pred, truth) mean(abs(pred - truth))
+rmse <- function(pred, truth) sqrt(mean((pred - truth)^2))
+
+metrics <- data.frame(
+  Estimator = c("Naive P(slip | F)", "Back-Door (Additive)", "Back-Door (Interaction)"),
+  MAE  = c(
+    mae(results$naive_est, results$true_do),
+    mae(results$causal_add, results$true_do),
+    mae(results$causal_inter, results$true_do)
+  ),
+  RMSE = c(
+    rmse(results$naive_est, results$true_do),
+    rmse(results$causal_add, results$true_do),
+    rmse(results$causal_inter, results$true_do)
+  )
+)
+
+cat("=== Intervention Curve Estimates ===\n")
+print(round(results[, c("grip_force", "naive_est", "causal_add", "causal_inter", "true_do", "inter_lo", "inter_hi")], 3))
+
+cat("\n=== Error Metrics vs. Ground-Truth do-Intervention ===\n")
+print(data.frame(Estimator = metrics$Estimator, round(metrics[, -1], 4)))
+
+# Policy recommendation: minimum safe grip force with upper 95% CI < 10% slip risk
+safe_forces <- results$grip_force[results$inter_hi < 0.10]
+if (length(safe_forces) > 0) {
+  cat(sprintf("\nRecommended minimum safe grip force (95%% CI upper < 10%%): %.1f N\n", min(safe_forces)))
+} else {
+  cat("\nNo tested grip force achieved 95%% CI upper < 10%% slip risk.\n")
+}
+
+# ------------------------------------------------------------------------------
+# 6. Formal DAG Verification with dagitty
+# ------------------------------------------------------------------------------
+if (requireNamespace("dagitty", quietly = TRUE)) {
+  library(dagitty)
+  robot_dag <- dagitty('dag {
+    friction -> slip
+    mass -> grip_force
+    mass -> slip
+    grip_force -> slip
+    slip -> success
+  }')
+  cat("\nValid Back-Door Adjustment Sets for grip_force -> slip:\n")
+  print(adjustmentSets(robot_dag, exposure = "grip_force", outcome = "slip"))
+}
+
+# ------------------------------------------------------------------------------
+# 7. Publication-Ready Visualization (ggplot2)
+# ------------------------------------------------------------------------------
+if (requireNamespace("ggplot2", quietly = TRUE)) {
+  library(ggplot2)
+  
+  plot_df <- rbind(
+    data.frame(grip_force = results$grip_force, prob = results$true_do,
+               lo = NA_real_, hi = NA_real_, Method = "Ground-Truth do(F)"),
+    data.frame(grip_force = results$grip_force, prob = results$causal_inter,
+               lo = results$inter_lo, hi = results$inter_hi, Method = "Back-Door (Interaction)"),
+    data.frame(grip_force = results$grip_force, prob = results$causal_add,
+               lo = NA_real_, hi = NA_real_, Method = "Back-Door (Additive)"),
+    data.frame(grip_force = results$grip_force, prob = results$naive_est,
+               lo = results$naive_lo, hi = results$naive_hi, Method = "Naive P(slip | F)")
+  )
+  
+  p <- ggplot(plot_df, aes(x = grip_force, y = prob, color = Method, fill = Method)) +
+    geom_ribbon(aes(ymin = lo, ymax = hi), alpha = 0.18, color = NA, na.rm = TRUE) +
+    geom_line(linewidth = 1.0) +
+    geom_point(size = 2.2) +
+    geom_hline(yintercept = 0.10, linetype = "dashed", color = "gray35") +
+    scale_y_continuous(labels = function(x) paste0(round(x * 100), "%"), limits = c(0, 1)) +
+    labs(
+      title = "Observational vs. Interventional Slip Probability",
+      subtitle = "Confounded robotic grasping SCM with 95% bootstrap confidence intervals (B = 200)",
+      x = "Commanded Grip Force, F (Newtons)",
+      y = "Probability of Slip, P(slip = 1)",
+      color = NULL, fill = NULL
+    ) +
+    theme_minimal(base_size = 12) +
+    theme(legend.position = "bottom")
+  
+  print(p)
+  ggsave("causal_robot_grip_curve.pdf", p, width = 7.5, height = 4.8)
+}
+
+# install.packages("gt")
+library(gt)
+
+# ------------------------------------------------------------------------------
+# Table 1: Descriptive Summary of Observational SCM Dataset (N = 5,000)
+# ------------------------------------------------------------------------------
+summary_stats <- data.frame(
+  Variable = c("Friction Coefficient", "Object Mass (kg)", "Grip Force (N)",
+               "Slip Indicator (0/1)", "Task Success (0/1)"),
+  Mean = c(mean(obs_data$friction), mean(obs_data$mass), mean(obs_data$grip_force),
+           mean(obs_data$slip), mean(obs_data$success)),
+  SD = c(sd(obs_data$friction), sd(obs_data$mass), sd(obs_data$grip_force),
+         sd(obs_data$slip), sd(obs_data$success)),
+  Min = c(min(obs_data$friction), min(obs_data$mass), min(obs_data$grip_force),
+          min(obs_data$slip), min(obs_data$success)),
+  Median = c(median(obs_data$friction), median(obs_data$mass), median(obs_data$grip_force),
+             median(obs_data$slip), median(obs_data$success)),
+  Max = c(max(obs_data$friction), max(obs_data$mass), max(obs_data$grip_force),
+          max(obs_data$slip), max(obs_data$success))
+)
+
+tbl_desc <- gt(summary_stats) |>
+  tab_header(
+    title = md("**Table 1. Descriptive Statistics of Simulated Robotic Grasping Data**"),
+    subtitle = sprintf("Observational dataset (N = %s)", format(nrow(obs_data), big.mark = ","))
+  ) |>
+  fmt_number(columns = c(Mean, SD, Min, Median, Max), decimals = 3) |>
+  cols_align(align = "center", columns = -Variable) |>
+  tab_source_note("Note: Slip and Task Success are binary indicators; Mean represents empirical rate.")
+
+# ------------------------------------------------------------------------------
+# Table 2: Intervention Curve Estimates & 95% Bootstrap CIs
+# ------------------------------------------------------------------------------
+tbl_results <- results |>
+  transform(
+    CI_95 = sprintf("[%.3f, %.3f]", inter_lo, inter_hi)
+  ) |>
+  subset(select = c(grip_force, naive_est, causal_add, causal_inter, CI_95, true_do)) |>
+  gt() |>
+  tab_header(
+    title = md("**Table 2. Estimated vs. Ground-Truth Slip Probability Under Intervention**"),
+    subtitle = md("Comparison of naive observational conditioning vs. back-door adjustment")
+  ) |>
+  cols_label(
+    grip_force   = "Grip Force (N)",
+    naive_est    = "Naive P(slip | F)",
+    causal_add   = "Back-Door (Additive)",
+    causal_inter = "Back-Door (Interaction)",
+    CI_95        = "95% Bootstrap CI",
+    true_do      = "True P(slip | do(F))"
+  ) |>
+  fmt_number(columns = c(naive_est, causal_add, causal_inter, true_do), decimals = 3) |>
+  cols_align(align = "center", columns = everything()) |>
+  tab_source_note("Note: 95% CIs reflect nonparametric bootstrap (B = 200) for the interaction model.")
+
+# ------------------------------------------------------------------------------
+# Table 3: Estimator Error Metrics (MAE & RMSE)
+# ------------------------------------------------------------------------------
+tbl_metrics <- gt(metrics) |>
+  tab_header(
+    title = md("**Table 3. Estimator Error Against Ground-Truth do-Intervention**")
+  ) |>
+  fmt_number(columns = c(MAE, RMSE), decimals = 4) |>
+  cols_align(align = "center", columns = c(MAE, RMSE))
+
+# Print tables in RStudio Viewer
+tbl_desc
+tbl_results
+tbl_metrics
+
+# Optional: save directly as image or HTML for your manuscript
+# gtsave(tbl_results, "table2_intervention_results.png")
+# gtsave(tbl_metrics, "table3_error_metrics.html")

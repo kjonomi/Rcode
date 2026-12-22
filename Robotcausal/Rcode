@@ -1,5 +1,22 @@
 
+# ==============================================================================
+# ADAPTIVE CAUSAL-PHYSICS LEARNING FOR SAFE DYNAMIC ROBOTIC GRASPING
+#
+# Integrated static and dynamic structural causal models
+# Four dynamic control policies
+# Common-random-number experimental design
+# Bootstrap uncertainty quantification
+# Sensitivity analysis
+#
+# Reproducibility: set.seed(42)
+# ==============================================================================
+
+rm(list = ls())
 set.seed(42)
+
+# ==============================================================================
+# 0. GENERAL FUNCTIONS
+# ==============================================================================
 
 sigmoid <- function(x) {
   plogis(pmax(pmin(x, 30), -30))
@@ -9,57 +26,381 @@ clip <- function(x, lower, upper) {
   pmin(pmax(x, lower), upper)
 }
 
-# ============================================================
-# Dynamic Structural Causal Model for Robotic Grasping
-# ============================================================
+rmse <- function(x, y) {
+  sqrt(mean((x - y)^2, na.rm = TRUE))
+}
+
+mae <- function(x, y) {
+  mean(abs(x - y), na.rm = TRUE)
+}
+
+round_numeric <- function(x, digits = 4) {
+
+  out <- x
+
+  numeric_cols <- vapply(
+    out,
+    is.numeric,
+    logical(1)
+  )
+
+  out[numeric_cols] <- lapply(
+    out[numeric_cols],
+    round,
+    digits = digits
+  )
+
+  out
+}
+
+# ==============================================================================
+# PART I. STATIC STRUCTURAL CAUSAL MODEL
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 1. Static SCM
+# ------------------------------------------------------------------------------
+
+simulate_robot_scm <- function(
+    n = 5000,
+    do_grip_force = NULL,
+    friction_range = c(0.2, 1.0)) {
+
+  friction <- runif(
+    n,
+    friction_range[1],
+    friction_range[2]
+  )
+
+  mass <- pmax(
+    rnorm(n, mean = 1.5, sd = 0.5),
+    0.2
+  )
+
+  if (is.null(do_grip_force)) {
+
+    # Observational grip-force assignment
+    grip_force <- 10 + 8 * mass +
+      rnorm(n, mean = 0, sd = 3)
+
+  } else {
+
+    # do(F = f): remove incoming causes of grip force
+    grip_force <- rep(do_grip_force, n)
+  }
+
+  grip_force <- pmax(grip_force, 1)
+
+  slip_probability <- sigmoid(
+    5.0 * mass -
+      0.35 * grip_force * friction +
+      0.5
+  )
+
+  slip <- rbinom(
+    n,
+    size = 1,
+    prob = slip_probability
+  )
+
+  success_probability <- ifelse(
+    slip == 1, 0.15, 0.92
+  )
+
+  success <- rbinom(
+    n,
+    size = 1,
+    prob = success_probability
+  )
+
+  data.frame(
+    friction = friction,
+    mass = mass,
+    grip_force = grip_force,
+    slip_probability = slip_probability,
+    slip = slip,
+    success = success
+  )
+}
+
+# ------------------------------------------------------------------------------
+# 2. Generate observational data
+# ------------------------------------------------------------------------------
+
+N_static <- 5000
+
+static_data <- simulate_robot_scm(
+  n = N_static
+)
+
+# Naive observational model
+static_naive <- glm(
+  slip ~ grip_force,
+  data = static_data,
+  family = binomial()
+)
+
+# Adjusted additive model
+static_additive <- glm(
+  slip ~ grip_force + mass + friction,
+  data = static_data,
+  family = binomial()
+)
+
+# Interaction model
+static_interaction <- glm(
+  slip ~ grip_force * friction + mass,
+  data = static_data,
+  family = binomial()
+)
+
+# ------------------------------------------------------------------------------
+# 3. Static causal intervention evaluation
+# ------------------------------------------------------------------------------
+
+static_force_grid <- seq(5, 45, by = 5)
+
+N_truth <- 20000
+
+static_results <- data.frame(
+  grip_force = static_force_grid,
+  naive = NA_real_,
+  additive = NA_real_,
+  interaction = NA_real_,
+  true_do = NA_real_
+)
+
+for (j in seq_along(static_force_grid)) {
+
+  f <- static_force_grid[j]
+
+  new_data <- static_data
+  new_data$grip_force <- f
+
+  static_results$naive[j] <- predict(
+    static_naive,
+    newdata = data.frame(grip_force = f),
+    type = "response"
+  )
+
+  static_results$additive[j] <- mean(
+    predict(
+      static_additive,
+      newdata = new_data,
+      type = "response"
+    )
+  )
+
+  static_results$interaction[j] <- mean(
+    predict(
+      static_interaction,
+      newdata = new_data,
+      type = "response"
+    )
+  )
+
+  intervention_data <- simulate_robot_scm(
+    n = N_truth,
+    do_grip_force = f
+  )
+
+  static_results$true_do[j] <- mean(
+    intervention_data$slip
+  )
+}
+
+cat("\n========================================\n")
+cat("STATIC SCM INTERVENTION RESULTS\n")
+cat("========================================\n")
+
+print(
+  round_numeric(static_results, 4),
+  row.names = FALSE
+)
+
+static_metrics <- data.frame(
+  Estimator = c(
+    "Naive observational",
+    "Adjusted additive",
+    "Adjusted interaction"
+  ),
+  MAE = c(
+    mae(static_results$naive, static_results$true_do),
+    mae(static_results$additive, static_results$true_do),
+    mae(static_results$interaction, static_results$true_do)
+  ),
+  RMSE = c(
+    rmse(static_results$naive, static_results$true_do),
+    rmse(static_results$additive, static_results$true_do),
+    rmse(static_results$interaction, static_results$true_do)
+  )
+)
+
+cat("\nSTATIC MODEL ERROR METRICS\n")
+
+print(
+  round_numeric(static_metrics, 4),
+  row.names = FALSE
+)
+
+# ==============================================================================
+# PART II. DYNAMIC STRUCTURAL CAUSAL MODEL
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 4. Generate common exogenous random numbers
+# ------------------------------------------------------------------------------
+
+# The same random inputs are used across policies.
+# This creates matched environmental conditions.
+
+generate_common_shocks <- function(
+    n = 1000,
+    T = 30) {
+
+  list(
+
+    mass = pmax(
+      rnorm(n, 1.5, 0.5),
+      0.2
+    ),
+
+    initial_friction = runif(
+      n, 0.3, 0.9
+    ),
+
+    friction_noise = matrix(
+      rnorm(n * T),
+      nrow = n,
+      ncol = T
+    ),
+
+    friction_sensor_noise = matrix(
+      rnorm(n * T),
+      nrow = n,
+      ncol = T
+    ),
+
+    velocity_sensor_noise = matrix(
+      rnorm(n * T),
+      nrow = n,
+      ncol = T
+    ),
+
+    velocity_noise = matrix(
+      rnorm(n * T),
+      nrow = n,
+      ncol = T
+    ),
+
+    slip_uniform = matrix(
+      runif(n * T),
+      nrow = n,
+      ncol = T
+    ),
+
+    success_uniform = runif(n)
+  )
+}
+
+# ------------------------------------------------------------------------------
+# 5. Dynamic robotic grasping simulator
+# ------------------------------------------------------------------------------
 
 simulate_dynamic_robot <- function(
-    n = 1000,
-    T = 300,
-    policy = c("fixed", "reactive", "adaptive", "causal"),
+
+    shocks,
+
+    policy = c(
+      "fixed",
+      "reactive",
+      "adaptive",
+      "causal"
+    ),
+
+    T = 30,
+
     delta = 0.05,
+
     force_min = 5,
-    force_max = 40) {
+
+    force_max = 40,
+
+    friction_sd = 0.025,
+
+    sensor_sd = 0.04,
+
+    velocity_sensor_sd = 0.05,
+
+    velocity_sd = 0.12) {
 
   policy <- match.arg(policy)
+
+  n <- length(shocks$mass)
+
+  stopifnot(
+    nrow(shocks$friction_noise) == n,
+    ncol(shocks$friction_noise) >= T
+  )
 
   episodes <- vector("list", n)
 
   for (i in seq_len(n)) {
 
-    # Initial object and environment
-    mass <- pmax(rnorm(1, 1.5, 0.5), 0.2)
-    mu0 <- runif(1, 0.3, 0.9)
+    # ----------------------------------------------------------
+    # Initial environmental conditions
+    # ----------------------------------------------------------
+
+    mass <- shocks$mass[i]
+
+    mu0 <- shocks$initial_friction[i]
 
     mu <- mu0
+
     velocity <- 0
+
     previous_slip <- 0
+
     previous_force <- 15
 
-    cumulative_risk <- 0
-    total_force_cost <- 0
     total_slips <- 0
+
+    total_force_cost <- 0
+
+    cumulative_risk_index <- 0
 
     history <- vector("list", T)
 
     for (t in seq_len(T)) {
 
-      # ------------------------------------------------------
-      # 1. Dynamic environmental evolution
-      # ------------------------------------------------------
+      # --------------------------------------------------------
+      # 1. Dynamic friction
+      # --------------------------------------------------------
 
       mu <- clip(
-        mu + rnorm(1, 0, 0.025),
-        0.2, 1.0
+        mu +
+          friction_sd *
+          shocks$friction_noise[i, t],
+        0.2,
+        1.0
       )
 
-      # Noisy sensor measurements
-      mu_obs <- clip(mu + rnorm(1, 0, 0.04), 0.2, 1.0)
-      velocity_obs <- velocity + rnorm(1, 0, 0.05)
+      # Sensor observations
+      mu_obs <- clip(
+        mu +
+          sensor_sd *
+          shocks$friction_sensor_noise[i, t],
+        0.2,
+        1.0
+      )
 
-      # ------------------------------------------------------
-      # 2. Adaptive control policies
-      # ------------------------------------------------------
+      velocity_obs <- velocity +
+        velocity_sensor_sd *
+        shocks$velocity_sensor_noise[i, t]
+
+      # --------------------------------------------------------
+      # 2. Grip-force policies
+      # --------------------------------------------------------
 
       if (policy == "fixed") {
 
@@ -79,14 +420,18 @@ simulate_dynamic_robot <- function(
 
       } else {
 
-        # Causal risk-constrained controller:
-        # Choose the smallest force satisfying a
-        # conditional per-period slip-risk constraint.
+        # Oracle causal risk-constrained controller
+        #
+        # Uses the specified structural risk equation.
+        # This is an oracle benchmark, not a learned model.
 
-        target_risk <- 1 - (1 - delta)^(1 / T)
+        target_risk <- 1 -
+          (1 - delta)^(1 / T)
 
         candidate_forces <- seq(
-          force_min, force_max, by = 0.5
+          force_min,
+          force_max,
+          by = 0.5
         )
 
         predicted_risk <- sigmoid(
@@ -97,32 +442,44 @@ simulate_dynamic_robot <- function(
             1.0 * previous_slip
         )
 
-        feasible <- which(predicted_risk <= target_risk)
+        feasible <- which(
+          predicted_risk <= target_risk
+        )
 
         if (length(feasible) > 0) {
-          force <- candidate_forces[min(feasible)]
+
+          force <- candidate_forces[
+            min(feasible)
+          ]
+
         } else {
+
           force <- force_max
         }
       }
 
-      force <- clip(force, force_min, force_max)
+      force <- clip(
+        force,
+        force_min,
+        force_max
+      )
 
-      # ------------------------------------------------------
-      # 3. Dynamic object instability
-      # ------------------------------------------------------
+      # --------------------------------------------------------
+      # 3. Dynamic object motion
+      # --------------------------------------------------------
 
       velocity <- max(
         0,
         0.75 * velocity +
           0.12 * mass -
           0.012 * force * mu +
-          rnorm(1, 0, 0.12)
+          velocity_sd *
+          shocks$velocity_noise[i, t]
       )
 
-      # ------------------------------------------------------
-      # 4. Structural equation for slip
-      # ------------------------------------------------------
+      # --------------------------------------------------------
+      # 4. Structural slip probability
+      # --------------------------------------------------------
 
       slip_probability <- sigmoid(
         -2.0 +
@@ -132,94 +489,152 @@ simulate_dynamic_robot <- function(
           1.0 * previous_slip
       )
 
-      slip <- rbinom(
-        1, size = 1,
-        prob = slip_probability
+      # Use matched uniform random numbers
+      slip <- as.integer(
+        shocks$slip_uniform[i, t] <
+          slip_probability
       )
 
-      # ------------------------------------------------------
-      # 5. Cumulative risk and force cost
-      # ------------------------------------------------------
+      # --------------------------------------------------------
+      # 5. Cumulative model-based risk index
+      # --------------------------------------------------------
 
-      cumulative_risk <- 1 -
-        (1 - cumulative_risk) *
+      cumulative_risk_index <- 1 -
+        (1 - cumulative_risk_index) *
         (1 - slip_probability)
 
       total_slips <- total_slips + slip
 
-      total_force_cost <- total_force_cost + force^2
+      total_force_cost <- total_force_cost +
+        force^2
 
-      # ------------------------------------------------------
-      # 6. Record dynamic history
-      # ------------------------------------------------------
+      # --------------------------------------------------------
+      # 6. Record trajectory
+      # --------------------------------------------------------
 
       history[[t]] <- data.frame(
+
         episode = i,
+
         time = t,
+
         mass = mass,
+
         friction = mu,
+
         friction_obs = mu_obs,
+
         velocity = velocity,
+
         velocity_obs = velocity_obs,
+
         grip_force = force,
+
         slip_probability = slip_probability,
+
         slip = slip,
-        cumulative_risk = cumulative_risk,
+
+        cumulative_risk_index =
+          cumulative_risk_index,
+
         force_cost = force^2,
+
         policy = policy
       )
 
       previous_slip <- slip
+
       previous_force <- force
     }
 
-    # --------------------------------------------------------
+    # ----------------------------------------------------------
     # 7. Episode-level task completion
-    # --------------------------------------------------------
+    # ----------------------------------------------------------
 
     success_probability <- sigmoid(
       3.0 -
-        5.0 * cumulative_risk -
+        5.0 * cumulative_risk_index -
         0.15 * total_slips
     )
 
-    success <- rbinom(
-      1, 1, success_probability
+    success <- as.integer(
+      shocks$success_uniform[i] <
+        success_probability
     )
 
     episodes[[i]] <- list(
-      history = do.call(rbind, history),
+
+      history = do.call(
+        rbind,
+        history
+      ),
+
       summary = data.frame(
+
         episode = i,
+
         policy = policy,
+
         mass = mass,
+
         initial_friction = mu0,
+
         success = success,
-        success_probability = success_probability,
+
+        success_probability =
+          success_probability,
+
         total_slips = total_slips,
-        any_slip = as.integer(total_slips > 0),
-        cumulative_risk = cumulative_risk,
-        mean_force = mean(
-          vapply(history, function(x) x$grip_force, numeric(1))
+
+        any_slip = as.integer(
+          total_slips > 0
         ),
+
+        cumulative_risk_index =
+          cumulative_risk_index,
+
+        mean_force = mean(
+          vapply(
+            history,
+            function(x) x$grip_force,
+            numeric(1)
+          )
+        ),
+
         force_cost = total_force_cost
       )
     )
   }
 
   list(
+
     history = do.call(
-      rbind, lapply(episodes, `[[`, "history")
+      rbind,
+      lapply(episodes, `[[`, "history")
     ),
+
     summary = do.call(
-      rbind, lapply(episodes, `[[`, "summary")
+      rbind,
+      lapply(episodes, `[[`, "summary")
     )
   )
 }
 
-# ============================================================
-# Compare Four Dynamic Intervention Policies
-# ============================================================
+# ==============================================================================
+# PART III. DYNAMIC POLICY COMPARISON
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 6. Simulation settings
+# ------------------------------------------------------------------------------
+
+N_dynamic <- 1000
+
+T_dynamic <- 30
+
+B <- 500
+
+delta <- 0.05
 
 policies <- c(
   "fixed",
@@ -228,62 +643,348 @@ policies <- c(
   "causal"
 )
 
+# Generate common environmental disturbances once
+common_shocks <- generate_common_shocks(
+  n = N_dynamic,
+  T = T_dynamic
+)
+
+# ------------------------------------------------------------------------------
+# 7. Run all policies under matched environmental conditions
+# ------------------------------------------------------------------------------
+
 dynamic_results <- lapply(
+
   policies,
+
   function(p) {
+
     simulate_dynamic_robot(
-      n = 1000,
-      T = 30,
+
+      shocks = common_shocks,
+
       policy = p,
-      delta = 0.05
+
+      T = T_dynamic,
+
+      delta = delta
     )
   }
 )
 
 names(dynamic_results) <- policies
 
+# ------------------------------------------------------------------------------
+# 8. Policy performance summary
+# ------------------------------------------------------------------------------
+
+calculate_policy_metrics <- function(x) {
+
+  d <- x$summary
+
+  data.frame(
+
+    Policy = unique(d$policy),
+
+    Success_Rate = mean(d$success),
+
+    Any_Slip_Rate = mean(d$any_slip),
+
+    Mean_Slips = mean(d$total_slips),
+
+    Mean_Force = mean(d$mean_force),
+
+    Mean_Force_Cost = mean(d$force_cost),
+
+    Mean_Cumulative_Risk =
+      mean(d$cumulative_risk_index)
+  )
+}
+
 dynamic_summary <- do.call(
+
   rbind,
-  lapply(dynamic_results, function(x) {
 
-    d <- x$summary
-
-    data.frame(
-      Policy = unique(d$policy),
-      Success_Rate = mean(d$success),
-      Any_Slip_Rate = mean(d$any_slip),
-      Mean_Slips = mean(d$total_slips),
-      Mean_Force = mean(d$mean_force),
-      Mean_Force_Cost = mean(d$force_cost),
-      Mean_Cumulative_Risk = mean(d$cumulative_risk)
-    )
-  })
+  lapply(
+    dynamic_results,
+    calculate_policy_metrics
+  )
 )
 
+rownames(dynamic_summary) <- NULL
+
+cat("\n========================================\n")
+cat("DYNAMIC POLICY PERFORMANCE\n")
+cat("========================================\n")
+
+# Correctly round only numerical columns
 print(
-  data.frame(
-    Policy = dynamic_summary$Policy,
-    round(
-      dynamic_summary[, -1],
-      digits = 4
-    )
-  ),
+  round_numeric(dynamic_summary, 4),
   row.names = FALSE
 )
 
-# ============================================================
-# Dynamic trajectories
-# ============================================================
+# ==============================================================================
+# PART IV. EPISODE-LEVEL BOOTSTRAP
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 9. Bootstrap confidence intervals
+# ------------------------------------------------------------------------------
+
+bootstrap_policy <- function(
+    summary_data,
+    B = 500) {
+
+  metric_names <- c(
+    "success",
+    "any_slip",
+    "total_slips",
+    "mean_force",
+    "force_cost",
+    "cumulative_risk_index"
+  )
+
+  boot <- matrix(
+    NA_real_,
+    nrow = B,
+    ncol = length(metric_names)
+  )
+
+  colnames(boot) <- metric_names
+
+  n <- nrow(summary_data)
+
+  for (b in seq_len(B)) {
+
+    idx <- sample.int(
+      n,
+      size = n,
+      replace = TRUE
+    )
+
+    d <- summary_data[idx, ]
+
+    boot[b, ] <- c(
+
+      mean(d$success),
+
+      mean(d$any_slip),
+
+      mean(d$total_slips),
+
+      mean(d$mean_force),
+
+      mean(d$force_cost),
+
+      mean(d$cumulative_risk_index)
+    )
+  }
+
+  estimates <- c(
+
+    mean(summary_data$success),
+
+    mean(summary_data$any_slip),
+
+    mean(summary_data$total_slips),
+
+    mean(summary_data$mean_force),
+
+    mean(summary_data$force_cost),
+
+    mean(summary_data$cumulative_risk_index)
+  )
+
+  data.frame(
+
+    Metric = metric_names,
+
+    Estimate = estimates,
+
+    Lower_95 = apply(
+      boot, 2, quantile,
+      probs = 0.025
+    ),
+
+    Upper_95 = apply(
+      boot, 2, quantile,
+      probs = 0.975
+    )
+  )
+}
+
+bootstrap_results <- do.call(
+
+  rbind,
+
+  lapply(
+    dynamic_results,
+
+    function(x) {
+
+      out <- bootstrap_policy(
+        x$summary,
+        B = B
+      )
+
+      out$Policy <- unique(
+        x$summary$policy
+      )
+
+      out
+    }
+  )
+)
+
+cat("\n========================================\n")
+cat("BOOTSTRAP 95% CONFIDENCE INTERVALS\n")
+cat("========================================\n")
+
+print(
+  round_numeric(bootstrap_results, 4),
+  row.names = FALSE
+)
+
+# ==============================================================================
+# PART V. PAIRED POLICY COMPARISONS
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 10. Paired differences across matched episodes
+# ------------------------------------------------------------------------------
+
+paired_policy_comparison <- function(
+    result_a,
+    result_b,
+    B = 500) {
+
+  a <- result_a$summary
+  b <- result_b$summary
+
+  stopifnot(
+    identical(a$episode, b$episode)
+  )
+
+  difference <- data.frame(
+
+    success = a$success - b$success,
+
+    any_slip = a$any_slip - b$any_slip,
+
+    total_slips =
+      a$total_slips - b$total_slips,
+
+    mean_force =
+      a$mean_force - b$mean_force,
+
+    force_cost =
+      a$force_cost - b$force_cost
+  )
+
+  n <- nrow(difference)
+
+  boot <- matrix(
+    NA_real_,
+    nrow = B,
+    ncol = ncol(difference)
+  )
+
+  colnames(boot) <- names(difference)
+
+  for (j in seq_len(B)) {
+
+    idx <- sample.int(
+      n,
+      n,
+      replace = TRUE
+    )
+
+    boot[j, ] <- colMeans(
+      difference[idx, , drop = FALSE]
+    )
+  }
+
+  data.frame(
+
+    Metric = names(difference),
+
+    Difference = colMeans(difference),
+
+    Lower_95 = apply(
+      boot, 2, quantile,
+      0.025
+    ),
+
+    Upper_95 = apply(
+      boot, 2, quantile,
+      0.975
+    )
+  )
+}
+
+# Compare all adaptive policies against fixed-force baseline
+paired_results <- do.call(
+
+  rbind,
+
+  lapply(
+    c("reactive", "adaptive", "causal"),
+
+    function(p) {
+
+      out <- paired_policy_comparison(
+        dynamic_results[[p]],
+        dynamic_results[["fixed"]],
+        B = B
+      )
+
+      out$Comparison <- paste(
+        p, "versus fixed"
+      )
+
+      out
+    }
+  )
+)
+
+cat("\n========================================\n")
+cat("PAIRED POLICY DIFFERENCES\n")
+cat("Positive values indicate higher values for the first policy.\n")
+cat("========================================\n")
+
+print(
+  round_numeric(paired_results, 4),
+  row.names = FALSE
+)
+
+# ==============================================================================
+# PART VI. DYNAMIC VISUALIZATION
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 11. Combine dynamic trajectories
+# ------------------------------------------------------------------------------
 
 all_history <- do.call(
+
   rbind,
-  lapply(dynamic_results, `[[`, "history")
+
+  lapply(
+    dynamic_results,
+    `[[`,
+    "history"
+  )
 )
+
+# ------------------------------------------------------------------------------
+# 12. Publication-ready plots
+# ------------------------------------------------------------------------------
 
 if (requireNamespace("ggplot2", quietly = TRUE)) {
 
   library(ggplot2)
 
+  # Dynamic grip-force trajectory
   p1 <- ggplot(
     all_history,
     aes(
@@ -292,19 +993,32 @@ if (requireNamespace("ggplot2", quietly = TRUE)) {
       color = policy
     )
   ) +
+
     stat_summary(
       fun = mean,
       geom = "line",
       linewidth = 1
     ) +
+
     labs(
       title = "Dynamic Grip-Force Adaptation",
+
+      subtitle = "Mean grip force across matched grasping episodes",
+
       x = "Time Step",
-      y = "Mean Grip Force",
+
+      y = "Mean Grip Force (N)",
+
       color = "Controller"
     ) +
-    theme_minimal()
 
+    theme_minimal(base_size = 12) +
+
+    theme(
+      legend.position = "bottom"
+    )
+
+  # Dynamic slip probability
   p2 <- ggplot(
     all_history,
     aes(
@@ -313,427 +1027,329 @@ if (requireNamespace("ggplot2", quietly = TRUE)) {
       color = policy
     )
   ) +
+
     stat_summary(
       fun = mean,
       geom = "line",
       linewidth = 1
     ) +
+
     labs(
-      title = "Dynamic Slip-Risk Trajectories",
+      title = "Dynamic Conditional Slip Probability",
+
+      subtitle = "Mean structural slip probability over time",
+
       x = "Time Step",
+
       y = "Mean Conditional Slip Probability",
+
       color = "Controller"
     ) +
-    theme_minimal()
+
+    theme_minimal(base_size = 12) +
+
+    theme(
+      legend.position = "bottom"
+    )
+
+  # Friction trajectories
+  p3 <- ggplot(
+    all_history,
+    aes(
+      x = time,
+      y = friction,
+      color = policy
+    )
+  ) +
+
+    stat_summary(
+      fun = mean,
+      geom = "line",
+      linewidth = 1
+    ) +
+
+    labs(
+      title = "Time-Varying Friction",
+
+      x = "Time Step",
+
+      y = "Mean Friction Coefficient",
+
+      color = "Controller"
+    ) +
+
+    theme_minimal(base_size = 12) +
+
+    theme(
+      legend.position = "bottom"
+    )
+
+  # Policy success rate
+  p4 <- ggplot(
+    dynamic_summary,
+    aes(
+      x = Policy,
+      y = Success_Rate,
+      fill = Policy
+    )
+  ) +
+
+    geom_col(width = 0.65) +
+
+    scale_y_continuous(
+      limits = c(0, 1)
+    ) +
+
+    labs(
+      title = "Task Success Rate by Control Policy",
+
+      x = "Control Policy",
+
+      y = "Success Probability"
+    ) +
+
+    theme_minimal(base_size = 12) +
+
+    theme(
+      legend.position = "none"
+    )
 
   print(p1)
   print(p2)
+  print(p3)
+  print(p4)
 
   ggsave(
     "dynamic_grip_force.pdf",
-    p1, width = 8, height = 5
+    p1,
+    width = 8,
+    height = 5
   )
 
   ggsave(
-    "dynamic_slip_risk.pdf",
-    p2, width = 8, height = 5
+    "dynamic_slip_probability.pdf",
+    p2,
+    width = 8,
+    height = 5
+  )
+
+  ggsave(
+    "dynamic_friction.pdf",
+    p3,
+    width = 8,
+    height = 5
+  )
+
+  ggsave(
+    "dynamic_policy_success.pdf",
+    p4,
+    width = 8,
+    height = 5
   )
 }
-
-#############################
-set.seed(42)
-
-# Helper: sigmoid function for probabilities
-sigmoid <- function(x) 1 / (1 + exp(-x))
-
-# 1. Define the Structural Causal Model (SCM)
-# Variables:
-#   friction   (U/V): surface friction coefficient (exogenous)
-#   mass       (V):   object mass in kg (confounder)
-#   grip_force (V):   commanded gripper force in Newtons
-#   slip       (V):   binary slippage indicator (1 = slipped, 0 = held)
-#   success    (V):   binary task completion (1 = success, 0 = failed)
-#
-# When do_grip_force is NULL -> observational data P(Y | X)
-# When do_grip_force is numeric -> intervention P(Y | do(grip_force = x))
-simulate_robot_scm <- function(n = 2000, do_grip_force = NULL) {
-  # Exogenous / environmental variables
-  friction <- runif(n, min = 0.2, max = 1.0)
-  mass     <- rnorm(n, mean = 1.5, sd = 0.5)
-  mass     <- pmax(mass, 0.2) # keep mass physically positive
-  
-  # Structural equation for grip_force (broken under do-intervention)
-  if (is.null(do_grip_force)) {
-    # Observational policy reacts to estimated mass + control noise
-    grip_force <- 10 + 8 * mass + rnorm(n, mean = 0, sd = 3)
-  } else {
-    # do(grip_force = x): sever incoming edges from mass
-    grip_force <- rep(do_grip_force, n)
-  }
-  grip_force <- pmax(grip_force, 1)
-  
-  # Structural equation for slip probability
-  # Slip increases with mass, decreases with grip_force * friction
-  effective_hold <- grip_force * friction
-  slip_prob <- sigmoid(5.0 * mass - 0.35 * effective_hold + 0.5)
-  slip <- rbinom(n, size = 1, prob = slip_prob)
-  
-  # Structural equation for task success
-  success_prob <- ifelse(slip == 1, 0.15, 0.92)
-  success <- rbinom(n, size = 1, prob = success_prob)
-  
-  data.frame(
-    friction   = friction,
-    mass       = mass,
-    grip_force = grip_force,
-    slip       = slip,
-    success    = success
-  )
-}
-
-# 2. Generate observational dataset
-obs_data <- simulate_robot_scm(n = 5000)
-
-# 3. Naive observational model (confounded by mass)
-naive_model <- glm(slip ~ grip_force, data = obs_data, family = binomial())
-
-# 4. Adjusted causal model (back-door adjustment controlling for mass & friction)
-causal_model <- glm(slip ~ grip_force + mass + friction, data = obs_data, family = binomial())
-
-# 5. Evaluate P(slip = 1 | do(grip_force = f)) across candidate grip forces
-force_grid <- seq(5, 45, by = 5)
-
-results <- data.frame(
-  grip_force = force_grid,
-  naive_est  = NA_real_,
-  causal_est = NA_real_,
-  true_do    = NA_real_
-)
-
-for (i in seq_along(force_grid)) {
-  f <- force_grid[i]
-  
-  # (a) Naive prediction: ignores confounding
-  results$naive_est[i] <- predict(
-    naive_model,
-    newdata = data.frame(grip_force = f),
-    type = "response"
-  )
-  
-  # (b) Back-door adjustment: E_{mass, friction}[P(slip | grip_force = f, mass, friction)]
-  adj_data <- obs_data
-  adj_data$grip_force <- f
-  results$causal_est[i] <- mean(predict(causal_model, newdata = adj_data, type = "response"))
-  
-  # (c) Ground-truth intervention directly from the SCM
-  int_data <- simulate_robot_scm(n = 5000, do_grip_force = f)
-  results$true_do[i] <- mean(int_data$slip)
-}
-
-print(round(results, 3))
-
-# 6. Select optimal minimum grip force keeping slip risk below 10%
-safe_forces <- results$grip_force[results$causal_est < 0.10]
-if (length(safe_forces) > 0) {
-  cat(sprintf("\nRecommended minimum grip force (do-intervention): %.1f N\n", min(safe_forces)))
-} else {
-  cat("\nNo tested grip force achieved <10% slip risk.\n")
-}
-# install.packages("dagitty")
-library(dagitty)
-
-robot_dag <- dagitty('dag {
-  friction -> slip
-  mass -> grip_force
-  mass -> slip
-  grip_force -> slip
-  slip -> success
-}')
-
-# Automatically find valid adjustment sets for the effect of grip_force on slip
-print(adjustmentSets(robot_dag, exposure = "grip_force", outcome = "slip"))
-
-# Plot DAG
-plot(graphLayout(robot_dag))
 
 # ==============================================================================
-# Publication-Grade SCM Simulation & Back-Door Adjustment for Robotic Grasping
-# Dependencies: ggplot2, dagitty (optional for DAG verification)
+# PART VII. SENSITIVITY ANALYSIS
 # ==============================================================================
 
-set.seed(42)
-
-# Helper: numerically stable sigmoid
-sigmoid <- function(x) 1 / (1 + exp(-x))
-
 # ------------------------------------------------------------------------------
-# 1. Structural Causal Model (SCM) Definition
-#    V = {friction, mass, grip_force, slip, success}
-#    Supports both observational P(Y | X) and interventional P(Y | do(X = x))
+# 13. Examine varying friction volatility
 # ------------------------------------------------------------------------------
-simulate_robot_scm <- function(n = 5000, do_grip_force = NULL,
-                               friction_range = c(0.2, 1.0)) {
-  # Exogenous / environmental variables
-  friction <- runif(n, min = friction_range[1], max = friction_range[2])
-  mass     <- pmax(rnorm(n, mean = 1.5, sd = 0.5), 0.2)
-  
-  # Structural equation for grip_force (severed under do-intervention)
-  if (is.null(do_grip_force)) {
-    # Observational policy reacts to object mass + actuation noise
-    grip_force <- 10 + 8 * mass + rnorm(n, mean = 0, sd = 3)
-  } else {
-    # do(grip_force = f): removes incoming causal edge mass -> grip_force
-    grip_force <- rep(do_grip_force, n)
-  }
-  grip_force <- pmax(grip_force, 1)
-  
-  # Structural equation for slip probability (multiplicative physics interaction)
-  effective_hold <- grip_force * friction
-  slip_logit     <- 5.0 * mass - 0.35 * effective_hold + 0.5
-  slip           <- rbinom(n, size = 1, prob = sigmoid(slip_logit))
-  
-  # Structural equation for task success
-  success_prob <- ifelse(slip == 1, 0.15, 0.92)
-  success      <- rbinom(n, size = 1, prob = success_prob)
-  
-  data.frame(friction, mass, grip_force, slip, success)
-}
 
-# ------------------------------------------------------------------------------
-# 2. Generate Observational Dataset & Fit Models
-# ------------------------------------------------------------------------------
-N_obs    <- 5000
-obs_data <- simulate_robot_scm(n = N_obs)
-
-# (a) Naive observational model (confounded by mass)
-naive_model <- glm(slip ~ grip_force, data = obs_data, family = binomial())
-
-# (b) Additive causal model (adjusted for confounders, misses interaction)
-causal_additive <- glm(
-  slip ~ grip_force + mass + friction,
-  data = obs_data, family = binomial()
+friction_scenarios <- c(
+  0.01,
+  0.025,
+  0.05,
+  0.10
 )
 
-# (c) Correctly specified causal model (includes grip_force * friction)
-causal_interaction <- glm(
-  slip ~ grip_force * friction + mass,
-  data = obs_data, family = binomial()
-)
+sensitivity_results <- list()
 
-# ------------------------------------------------------------------------------
-# 3. Back-Door Adjustment + Ground-Truth do-Intervention Evaluation
-# ------------------------------------------------------------------------------
-force_grid <- seq(5, 45, by = 5)
-n_int      <- 20000 # large sample for low-variance ground truth
+# Use the same underlying standard-normal shocks
+# for each friction-volatility scenario.
 
-evaluate_estimators <- function(data, grid, n_truth = n_int) {
-  m_naive <- glm(slip ~ grip_force, data = data, family = binomial())
-  m_add   <- glm(slip ~ grip_force + mass + friction, data = data, family = binomial())
-  m_int   <- glm(slip ~ grip_force * friction + mass, data = data, family = binomial())
-  
-  out <- data.frame(
-    grip_force   = grid,
-    naive_est    = NA_real_,
-    causal_add   = NA_real_,
-    causal_inter = NA_real_,
-    true_do      = NA_real_
-  )
-  
-  for (i in seq_along(grid)) {
-    f <- grid[i]
-    adj_df <- data
-    adj_df$grip_force <- f
-    
-    out$naive_est[i]    <- predict(m_naive, newdata = data.frame(grip_force = f), type = "response")
-    out$causal_add[i]   <- mean(predict(m_add, newdata = adj_df, type = "response"))
-    out$causal_inter[i] <- mean(predict(m_int, newdata = adj_df, type = "response"))
-    
-    if (!is.null(n_truth)) {
-      int_df <- simulate_robot_scm(n = n_truth, do_grip_force = f)
-      out$true_do[i] <- mean(int_df$slip)
+for (sd_value in friction_scenarios) {
+
+  scenario_results <- lapply(
+
+    policies,
+
+    function(p) {
+
+      simulate_dynamic_robot(
+
+        shocks = common_shocks,
+
+        policy = p,
+
+        T = T_dynamic,
+
+        delta = delta,
+
+        friction_sd = sd_value
+      )
     }
-  }
-  out
-}
-
-results <- evaluate_estimators(obs_data, force_grid, n_truth = n_int)
-
-# ------------------------------------------------------------------------------
-# 4. Nonparametric Bootstrap 95% Confidence Intervals (B = 200)
-# ------------------------------------------------------------------------------
-B <- 200
-boot_inter <- matrix(NA_real_, nrow = B, ncol = length(force_grid))
-boot_naive <- matrix(NA_real_, nrow = B, ncol = length(force_grid))
-
-for (b in seq_len(B)) {
-  idx <- sample.int(N_obs, size = N_obs, replace = TRUE)
-  res_b <- evaluate_estimators(obs_data[idx, ], force_grid, n_truth = NULL)
-  boot_inter[b, ] <- res_b$causal_inter
-  boot_naive[b, ] <- res_b$naive_est
-}
-
-results$inter_lo <- apply(boot_inter, 2, quantile, probs = 0.025)
-results$inter_hi <- apply(boot_inter, 2, quantile, probs = 0.975)
-results$naive_lo <- apply(boot_naive, 2, quantile, probs = 0.025)
-results$naive_hi <- apply(boot_naive, 2, quantile, probs = 0.975)
-
-# ------------------------------------------------------------------------------
-# 5. Summary Table & Quantitative Error Metrics (for Paper Results Section)
-# ------------------------------------------------------------------------------
-mae  <- function(pred, truth) mean(abs(pred - truth))
-rmse <- function(pred, truth) sqrt(mean((pred - truth)^2))
-
-metrics <- data.frame(
-  Estimator = c("Naive P(slip | F)", "Back-Door (Additive)", "Back-Door (Interaction)"),
-  MAE  = c(
-    mae(results$naive_est, results$true_do),
-    mae(results$causal_add, results$true_do),
-    mae(results$causal_inter, results$true_do)
-  ),
-  RMSE = c(
-    rmse(results$naive_est, results$true_do),
-    rmse(results$causal_add, results$true_do),
-    rmse(results$causal_inter, results$true_do)
   )
+
+  names(scenario_results) <- policies
+
+  scenario_summary <- do.call(
+
+    rbind,
+
+    lapply(
+      scenario_results,
+      calculate_policy_metrics
+    )
+  )
+
+  scenario_summary$Friction_SD <- sd_value
+
+  sensitivity_results[[as.character(sd_value)]] <-
+    scenario_summary
+}
+
+sensitivity_table <- do.call(
+  rbind,
+  sensitivity_results
 )
 
-cat("=== Intervention Curve Estimates ===\n")
-print(round(results[, c("grip_force", "naive_est", "causal_add", "causal_inter", "true_do", "inter_lo", "inter_hi")], 3))
+rownames(sensitivity_table) <- NULL
 
-cat("\n=== Error Metrics vs. Ground-Truth do-Intervention ===\n")
-print(data.frame(Estimator = metrics$Estimator, round(metrics[, -1], 4)))
+cat("\n========================================\n")
+cat("FRICTION SENSITIVITY ANALYSIS\n")
+cat("========================================\n")
 
-# Policy recommendation: minimum safe grip force with upper 95% CI < 10% slip risk
-safe_forces <- results$grip_force[results$inter_hi < 0.10]
-if (length(safe_forces) > 0) {
-  cat(sprintf("\nRecommended minimum safe grip force (95%% CI upper < 10%%): %.1f N\n", min(safe_forces)))
-} else {
-  cat("\nNo tested grip force achieved 95%% CI upper < 10%% slip risk.\n")
-}
+print(
+  round_numeric(sensitivity_table, 4),
+  row.names = FALSE
+)
+
+# ==============================================================================
+# PART VIII. OPTIONAL DAG VERIFICATION
+# ==============================================================================
 
 # ------------------------------------------------------------------------------
-# 6. Formal DAG Verification with dagitty
+# 14. Static causal DAG
 # ------------------------------------------------------------------------------
+
 if (requireNamespace("dagitty", quietly = TRUE)) {
+
   library(dagitty)
+
   robot_dag <- dagitty('dag {
-    friction -> slip
+
     mass -> grip_force
+
     mass -> slip
+
+    friction -> slip
+
     grip_force -> slip
+
     slip -> success
+
   }')
-  cat("\nValid Back-Door Adjustment Sets for grip_force -> slip:\n")
-  print(adjustmentSets(robot_dag, exposure = "grip_force", outcome = "slip"))
-}
 
-# ------------------------------------------------------------------------------
-# 7. Publication-Ready Visualization (ggplot2)
-# ------------------------------------------------------------------------------
-if (requireNamespace("ggplot2", quietly = TRUE)) {
-  library(ggplot2)
-  
-  plot_df <- rbind(
-    data.frame(grip_force = results$grip_force, prob = results$true_do,
-               lo = NA_real_, hi = NA_real_, Method = "Ground-Truth do(F)"),
-    data.frame(grip_force = results$grip_force, prob = results$causal_inter,
-               lo = results$inter_lo, hi = results$inter_hi, Method = "Back-Door (Interaction)"),
-    data.frame(grip_force = results$grip_force, prob = results$causal_add,
-               lo = NA_real_, hi = NA_real_, Method = "Back-Door (Additive)"),
-    data.frame(grip_force = results$grip_force, prob = results$naive_est,
-               lo = results$naive_lo, hi = results$naive_hi, Method = "Naive P(slip | F)")
+  cat("\n========================================\n")
+  cat("STATIC DAG ADJUSTMENT SETS\n")
+  cat("========================================\n")
+
+  print(
+    adjustmentSets(
+      robot_dag,
+      exposure = "grip_force",
+      outcome = "slip"
+    )
   )
-  
-  p <- ggplot(plot_df, aes(x = grip_force, y = prob, color = Method, fill = Method)) +
-    geom_ribbon(aes(ymin = lo, ymax = hi), alpha = 0.18, color = NA, na.rm = TRUE) +
-    geom_line(linewidth = 1.0) +
-    geom_point(size = 2.2) +
-    geom_hline(yintercept = 0.10, linetype = "dashed", color = "gray35") +
-    scale_y_continuous(labels = function(x) paste0(round(x * 100), "%"), limits = c(0, 1)) +
-    labs(
-      title = "Observational vs. Interventional Slip Probability",
-      subtitle = "Confounded robotic grasping SCM with 95% bootstrap confidence intervals (B = 200)",
-      x = "Commanded Grip Force, F (Newtons)",
-      y = "Probability of Slip, P(slip = 1)",
-      color = NULL, fill = NULL
-    ) +
-    theme_minimal(base_size = 12) +
-    theme(legend.position = "bottom")
-  
-  print(p)
-  ggsave("causal_robot_grip_curve.pdf", p, width = 7.5, height = 4.8)
 }
 
-# install.packages("gt")
-library(gt)
+# ==============================================================================
+# PART IX. EXPORT RESULTS
+# ==============================================================================
 
 # ------------------------------------------------------------------------------
-# Table 1: Descriptive Summary of Observational SCM Dataset (N = 5,000)
+# 15. Export summary tables
 # ------------------------------------------------------------------------------
-summary_stats <- data.frame(
-  Variable = c("Friction Coefficient", "Object Mass (kg)", "Grip Force (N)",
-               "Slip Indicator (0/1)", "Task Success (0/1)"),
-  Mean = c(mean(obs_data$friction), mean(obs_data$mass), mean(obs_data$grip_force),
-           mean(obs_data$slip), mean(obs_data$success)),
-  SD = c(sd(obs_data$friction), sd(obs_data$mass), sd(obs_data$grip_force),
-         sd(obs_data$slip), sd(obs_data$success)),
-  Min = c(min(obs_data$friction), min(obs_data$mass), min(obs_data$grip_force),
-          min(obs_data$slip), min(obs_data$success)),
-  Median = c(median(obs_data$friction), median(obs_data$mass), median(obs_data$grip_force),
-             median(obs_data$slip), median(obs_data$success)),
-  Max = c(max(obs_data$friction), max(obs_data$mass), max(obs_data$grip_force),
-          max(obs_data$slip), max(obs_data$success))
+
+write.csv(
+  static_results,
+  "static_scm_intervention_results.csv",
+  row.names = FALSE
 )
 
-tbl_desc <- gt(summary_stats) |>
-  tab_header(
-    title = md("**Table 1. Descriptive Statistics of Simulated Robotic Grasping Data**"),
-    subtitle = sprintf("Observational dataset (N = %s)", format(nrow(obs_data), big.mark = ","))
-  ) |>
-  fmt_number(columns = c(Mean, SD, Min, Median, Max), decimals = 3) |>
-  cols_align(align = "center", columns = -Variable) |>
-  tab_source_note("Note: Slip and Task Success are binary indicators; Mean represents empirical rate.")
+write.csv(
+  static_metrics,
+  "static_scm_error_metrics.csv",
+  row.names = FALSE
+)
 
-# ------------------------------------------------------------------------------
-# Table 2: Intervention Curve Estimates & 95% Bootstrap CIs
-# ------------------------------------------------------------------------------
-tbl_results <- results |>
-  transform(
-    CI_95 = sprintf("[%.3f, %.3f]", inter_lo, inter_hi)
-  ) |>
-  subset(select = c(grip_force, naive_est, causal_add, causal_inter, CI_95, true_do)) |>
-  gt() |>
-  tab_header(
-    title = md("**Table 2. Estimated vs. Ground-Truth Slip Probability Under Intervention**"),
-    subtitle = md("Comparison of naive observational conditioning vs. back-door adjustment")
-  ) |>
-  cols_label(
-    grip_force   = "Grip Force (N)",
-    naive_est    = "Naive P(slip | F)",
-    causal_add   = "Back-Door (Additive)",
-    causal_inter = "Back-Door (Interaction)",
-    CI_95        = "95% Bootstrap CI",
-    true_do      = "True P(slip | do(F))"
-  ) |>
-  fmt_number(columns = c(naive_est, causal_add, causal_inter, true_do), decimals = 3) |>
-  cols_align(align = "center", columns = everything()) |>
-  tab_source_note("Note: 95% CIs reflect nonparametric bootstrap (B = 200) for the interaction model.")
+write.csv(
+  dynamic_summary,
+  "dynamic_policy_summary.csv",
+  row.names = FALSE
+)
 
-# ------------------------------------------------------------------------------
-# Table 3: Estimator Error Metrics (MAE & RMSE)
-# ------------------------------------------------------------------------------
-tbl_metrics <- gt(metrics) |>
-  tab_header(
-    title = md("**Table 3. Estimator Error Against Ground-Truth do-Intervention**")
-  ) |>
-  fmt_number(columns = c(MAE, RMSE), decimals = 4) |>
-  cols_align(align = "center", columns = c(MAE, RMSE))
+write.csv(
+  bootstrap_results,
+  "dynamic_bootstrap_results.csv",
+  row.names = FALSE
+)
 
-# Print tables in RStudio Viewer
-tbl_desc
-tbl_results
-tbl_metrics
+write.csv(
+  paired_results,
+  "dynamic_paired_comparisons.csv",
+  row.names = FALSE
+)
 
-# Optional: save directly as image or HTML for your manuscript
-# gtsave(tbl_results, "table2_intervention_results.png")
-# gtsave(tbl_metrics, "table3_error_metrics.html")
+write.csv(
+  sensitivity_table,
+  "dynamic_sensitivity_analysis.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  all_history,
+  "dynamic_robot_trajectories.csv",
+  row.names = FALSE
+)
+
+# ==============================================================================
+# 16. Final completion message
+# ==============================================================================
+
+cat("\n========================================\n")
+cat("DYNAMIC ROBOTIC GRASPING SIMULATION COMPLETED\n")
+cat("========================================\n")
+
+cat("Random seed: 42\n")
+
+cat("Number of episodes:", N_dynamic, "\n")
+
+cat("Time steps per episode:", T_dynamic, "\n")
+
+cat("Number of policies:", length(policies), "\n")
+
+cat("Bootstrap replications:", B, "\n")
+
+cat("Friction scenarios:", length(friction_scenarios), "\n")
+
+cat("\nGenerated output files:\n")
+
+cat("1. static_scm_intervention_results.csv\n")
+cat("2. static_scm_error_metrics.csv\n")
+cat("3. dynamic_policy_summary.csv\n")
+cat("4. dynamic_bootstrap_results.csv\n")
+cat("5. dynamic_paired_comparisons.csv\n")
+cat("6. dynamic_sensitivity_analysis.csv\n")
+cat("7. dynamic_robot_trajectories.csv\n")
+cat("8. dynamic_grip_force.pdf\n")
+cat("9. dynamic_slip_probability.pdf\n")
+cat("10. dynamic_friction.pdf\n")
+cat("11. dynamic_policy_success.pdf\n")
+
+cat("\nAll analyses completed.\n")
+
+# ==============================================================================
+# END OF SCRIPT
+# ==============================================================================

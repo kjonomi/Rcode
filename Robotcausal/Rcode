@@ -15,7 +15,7 @@ clip <- function(x, lower, upper) {
 
 simulate_dynamic_robot <- function(
     n = 1000,
-    T = 30,
+    T = 300,
     policy = c("fixed", "reactive", "adaptive", "causal"),
     delta = 0.05,
     force_min = 5,
@@ -261,7 +261,13 @@ dynamic_summary <- do.call(
 )
 
 print(
-  round(dynamic_summary, 4),
+  data.frame(
+    Policy = dynamic_summary$Policy,
+    round(
+      dynamic_summary[, -1],
+      digits = 4
+    )
+  ),
   row.names = FALSE
 )
 

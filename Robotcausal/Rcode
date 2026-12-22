@@ -1,3 +1,340 @@
+
+set.seed(42)
+
+sigmoid <- function(x) {
+  plogis(pmax(pmin(x, 30), -30))
+}
+
+clip <- function(x, lower, upper) {
+  pmin(pmax(x, lower), upper)
+}
+
+# ============================================================
+# Dynamic Structural Causal Model for Robotic Grasping
+# ============================================================
+
+simulate_dynamic_robot <- function(
+    n = 1000,
+    T = 30,
+    policy = c("fixed", "reactive", "adaptive", "causal"),
+    delta = 0.05,
+    force_min = 5,
+    force_max = 40) {
+
+  policy <- match.arg(policy)
+
+  episodes <- vector("list", n)
+
+  for (i in seq_len(n)) {
+
+    # Initial object and environment
+    mass <- pmax(rnorm(1, 1.5, 0.5), 0.2)
+    mu0 <- runif(1, 0.3, 0.9)
+
+    mu <- mu0
+    velocity <- 0
+    previous_slip <- 0
+    previous_force <- 15
+
+    cumulative_risk <- 0
+    total_force_cost <- 0
+    total_slips <- 0
+
+    history <- vector("list", T)
+
+    for (t in seq_len(T)) {
+
+      # ------------------------------------------------------
+      # 1. Dynamic environmental evolution
+      # ------------------------------------------------------
+
+      mu <- clip(
+        mu + rnorm(1, 0, 0.025),
+        0.2, 1.0
+      )
+
+      # Noisy sensor measurements
+      mu_obs <- clip(mu + rnorm(1, 0, 0.04), 0.2, 1.0)
+      velocity_obs <- velocity + rnorm(1, 0, 0.05)
+
+      # ------------------------------------------------------
+      # 2. Adaptive control policies
+      # ------------------------------------------------------
+
+      if (policy == "fixed") {
+
+        force <- 22
+
+      } else if (policy == "reactive") {
+
+        force <- previous_force +
+          7 * previous_slip
+
+      } else if (policy == "adaptive") {
+
+        force <- previous_force +
+          2.0 * abs(velocity_obs) +
+          5.0 * previous_slip +
+          1.5 * (0.65 - mu_obs)
+
+      } else {
+
+        # Causal risk-constrained controller:
+        # Choose the smallest force satisfying a
+        # conditional per-period slip-risk constraint.
+
+        target_risk <- 1 - (1 - delta)^(1 / T)
+
+        candidate_forces <- seq(
+          force_min, force_max, by = 0.5
+        )
+
+        predicted_risk <- sigmoid(
+          -2.0 +
+            1.2 * mass -
+            0.22 * candidate_forces * mu_obs +
+            0.8 * abs(velocity_obs) +
+            1.0 * previous_slip
+        )
+
+        feasible <- which(predicted_risk <= target_risk)
+
+        if (length(feasible) > 0) {
+          force <- candidate_forces[min(feasible)]
+        } else {
+          force <- force_max
+        }
+      }
+
+      force <- clip(force, force_min, force_max)
+
+      # ------------------------------------------------------
+      # 3. Dynamic object instability
+      # ------------------------------------------------------
+
+      velocity <- max(
+        0,
+        0.75 * velocity +
+          0.12 * mass -
+          0.012 * force * mu +
+          rnorm(1, 0, 0.12)
+      )
+
+      # ------------------------------------------------------
+      # 4. Structural equation for slip
+      # ------------------------------------------------------
+
+      slip_probability <- sigmoid(
+        -2.0 +
+          1.2 * mass -
+          0.22 * force * mu +
+          0.8 * velocity +
+          1.0 * previous_slip
+      )
+
+      slip <- rbinom(
+        1, size = 1,
+        prob = slip_probability
+      )
+
+      # ------------------------------------------------------
+      # 5. Cumulative risk and force cost
+      # ------------------------------------------------------
+
+      cumulative_risk <- 1 -
+        (1 - cumulative_risk) *
+        (1 - slip_probability)
+
+      total_slips <- total_slips + slip
+
+      total_force_cost <- total_force_cost + force^2
+
+      # ------------------------------------------------------
+      # 6. Record dynamic history
+      # ------------------------------------------------------
+
+      history[[t]] <- data.frame(
+        episode = i,
+        time = t,
+        mass = mass,
+        friction = mu,
+        friction_obs = mu_obs,
+        velocity = velocity,
+        velocity_obs = velocity_obs,
+        grip_force = force,
+        slip_probability = slip_probability,
+        slip = slip,
+        cumulative_risk = cumulative_risk,
+        force_cost = force^2,
+        policy = policy
+      )
+
+      previous_slip <- slip
+      previous_force <- force
+    }
+
+    # --------------------------------------------------------
+    # 7. Episode-level task completion
+    # --------------------------------------------------------
+
+    success_probability <- sigmoid(
+      3.0 -
+        5.0 * cumulative_risk -
+        0.15 * total_slips
+    )
+
+    success <- rbinom(
+      1, 1, success_probability
+    )
+
+    episodes[[i]] <- list(
+      history = do.call(rbind, history),
+      summary = data.frame(
+        episode = i,
+        policy = policy,
+        mass = mass,
+        initial_friction = mu0,
+        success = success,
+        success_probability = success_probability,
+        total_slips = total_slips,
+        any_slip = as.integer(total_slips > 0),
+        cumulative_risk = cumulative_risk,
+        mean_force = mean(
+          vapply(history, function(x) x$grip_force, numeric(1))
+        ),
+        force_cost = total_force_cost
+      )
+    )
+  }
+
+  list(
+    history = do.call(
+      rbind, lapply(episodes, `[[`, "history")
+    ),
+    summary = do.call(
+      rbind, lapply(episodes, `[[`, "summary")
+    )
+  )
+}
+
+# ============================================================
+# Compare Four Dynamic Intervention Policies
+# ============================================================
+
+policies <- c(
+  "fixed",
+  "reactive",
+  "adaptive",
+  "causal"
+)
+
+dynamic_results <- lapply(
+  policies,
+  function(p) {
+    simulate_dynamic_robot(
+      n = 1000,
+      T = 30,
+      policy = p,
+      delta = 0.05
+    )
+  }
+)
+
+names(dynamic_results) <- policies
+
+dynamic_summary <- do.call(
+  rbind,
+  lapply(dynamic_results, function(x) {
+
+    d <- x$summary
+
+    data.frame(
+      Policy = unique(d$policy),
+      Success_Rate = mean(d$success),
+      Any_Slip_Rate = mean(d$any_slip),
+      Mean_Slips = mean(d$total_slips),
+      Mean_Force = mean(d$mean_force),
+      Mean_Force_Cost = mean(d$force_cost),
+      Mean_Cumulative_Risk = mean(d$cumulative_risk)
+    )
+  })
+)
+
+print(
+  round(dynamic_summary, 4),
+  row.names = FALSE
+)
+
+# ============================================================
+# Dynamic trajectories
+# ============================================================
+
+all_history <- do.call(
+  rbind,
+  lapply(dynamic_results, `[[`, "history")
+)
+
+if (requireNamespace("ggplot2", quietly = TRUE)) {
+
+  library(ggplot2)
+
+  p1 <- ggplot(
+    all_history,
+    aes(
+      x = time,
+      y = grip_force,
+      color = policy
+    )
+  ) +
+    stat_summary(
+      fun = mean,
+      geom = "line",
+      linewidth = 1
+    ) +
+    labs(
+      title = "Dynamic Grip-Force Adaptation",
+      x = "Time Step",
+      y = "Mean Grip Force",
+      color = "Controller"
+    ) +
+    theme_minimal()
+
+  p2 <- ggplot(
+    all_history,
+    aes(
+      x = time,
+      y = slip_probability,
+      color = policy
+    )
+  ) +
+    stat_summary(
+      fun = mean,
+      geom = "line",
+      linewidth = 1
+    ) +
+    labs(
+      title = "Dynamic Slip-Risk Trajectories",
+      x = "Time Step",
+      y = "Mean Conditional Slip Probability",
+      color = "Controller"
+    ) +
+    theme_minimal()
+
+  print(p1)
+  print(p2)
+
+  ggsave(
+    "dynamic_grip_force.pdf",
+    p1, width = 8, height = 5
+  )
+
+  ggsave(
+    "dynamic_slip_risk.pdf",
+    p2, width = 8, height = 5
+  )
+}
+
+#############################
 set.seed(42)
 
 # Helper: sigmoid function for probabilities

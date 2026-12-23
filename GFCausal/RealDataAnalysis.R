@@ -152,7 +152,7 @@ BOOT_B <- 1000
 
 # Backtest assumptions
 COST_BPS_ONE_WAY <- 5
-TRADING_DAYS <- 2000
+TRADING_DAYS <- 200
 
 # IMPORTANT:
 # Set these according to the actual input data.

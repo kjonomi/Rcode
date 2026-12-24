@@ -1,5 +1,4 @@
-# Graph-Frequency versus Graph-Convolution Representation Learning for Causal Inference with Functional Temporal Data
-
+# Graph-Based Causal Representation Learning for Financial Decision-Making
 This repository contains the code and materials for the study:
 
 > **Graph-Frequency versus Graph-Convolution Representation Learning for Causal Inference with Functional Temporal Data**

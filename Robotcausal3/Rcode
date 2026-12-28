@@ -1,0 +1,737 @@
+# ==============================================================================
+# HIERARCHICAL DIGITAL TWIN CALIBRATION FOR ADAPTIVE CAUSAL-PHYSICS LEARNING
+# (SAFE DYNAMIC ROBOTIC GRASPING)
+#
+# Updates applied from Ford Digital Twin Hierarchical Calibration concept:
+#   - Multi-level parameter structure: universal (global) + episode-specific
+#   - Calibration comparison: Pooled vs. Unpooled vs. Hierarchical (GLMM)
+#   - Future-trip parameter estimation from observable context features
+#   - New "calibrated_dt" control policy using learned digital twin parameters
+#   - Preserves original static SCM, common-random-number design, bootstrap CIs,
+#     paired comparisons, plots, sensitivity analysis, and CSV exports.
+#
+# Reproducibility: set.seed(42)
+# ==============================================================================
+
+rm(list = ls())
+set.seed(42)
+
+# ==============================================================================
+# 0. GENERAL FUNCTIONS
+# ==============================================================================
+
+sigmoid <- function(x) {
+  plogis(pmax(pmin(x, 30), -30))
+}
+
+clip <- function(x, lower, upper) {
+  pmin(pmax(x, lower), upper)
+}
+
+rmse <- function(x, y) {
+  sqrt(mean((x - y)^2, na.rm = TRUE))
+}
+
+mae <- function(x, y) {
+  mean(abs(x - y), na.rm = TRUE)
+}
+
+round_numeric <- function(x, digits = 4) {
+  out <- x
+  numeric_cols <- vapply(out, is.numeric, logical(1))
+  out[numeric_cols] <- lapply(out[numeric_cols], round, digits = digits)
+  out
+}
+
+# True universal structural parameters (used to generate "real-world" data)
+TRUE_UNIVERSAL <- list(
+  intercept = -2.0,
+  mass      =  1.2,
+  force_mu  = -0.22,
+  velocity  =  0.8,
+  prev_slip =  1.0
+)
+
+# ==============================================================================
+# PART I. STATIC STRUCTURAL CAUSAL MODEL
+# ==============================================================================
+
+simulate_robot_scm <- function(
+    n = 5000,
+    do_grip_force = NULL,
+    friction_range = c(0.2, 1.0)) {
+
+  friction <- runif(n, friction_range[1], friction_range[2])
+  mass <- pmax(rnorm(n, mean = 1.5, sd = 0.5), 0.2)
+
+  if (is.null(do_grip_force)) {
+    grip_force <- 10 + 8 * mass + rnorm(n, mean = 0, sd = 3)
+  } else {
+    grip_force <- rep(do_grip_force, n)
+  }
+  grip_force <- pmax(grip_force, 1)
+
+  slip_probability <- sigmoid(5.0 * mass - 0.35 * grip_force * friction + 0.5)
+  slip <- rbinom(n, size = 1, prob = slip_probability)
+  success_probability <- ifelse(slip == 1, 0.15, 0.92)
+  success <- rbinom(n, size = 1, prob = success_probability)
+
+  data.frame(
+    friction = friction,
+    mass = mass,
+    grip_force = grip_force,
+    slip_probability = slip_probability,
+    slip = slip,
+    success = success
+  )
+}
+
+N_static <- 5000
+static_data <- simulate_robot_scm(n = N_static)
+
+static_naive <- glm(slip ~ grip_force, data = static_data, family = binomial())
+static_additive <- glm(slip ~ grip_force + mass + friction, data = static_data, family = binomial())
+static_interaction <- glm(slip ~ grip_force * friction + mass, data = static_data, family = binomial())
+
+static_force_grid <- seq(5, 45, by = 5)
+N_truth <- 20000
+
+static_results <- data.frame(
+  grip_force = static_force_grid,
+  naive = NA_real_,
+  additive = NA_real_,
+  interaction = NA_real_,
+  true_do = NA_real_
+)
+
+for (j in seq_along(static_force_grid)) {
+  f <- static_force_grid[j]
+  new_data <- static_data
+  new_data$grip_force <- f
+
+  static_results$naive[j] <- predict(static_naive, newdata = data.frame(grip_force = f), type = "response")
+  static_results$additive[j] <- mean(predict(static_additive, newdata = new_data, type = "response"))
+  static_results$interaction[j] <- mean(predict(static_interaction, newdata = new_data, type = "response"))
+  static_results$true_do[j] <- mean(simulate_robot_scm(n = N_truth, do_grip_force = f)$slip)
+}
+
+cat("\n========================================\n")
+cat("STATIC SCM INTERVENTION RESULTS\n")
+cat("========================================\n")
+print(round_numeric(static_results, 4), row.names = FALSE)
+
+static_metrics <- data.frame(
+  Estimator = c("Naive observational", "Adjusted additive", "Adjusted interaction"),
+  MAE = c(
+    mae(static_results$naive, static_results$true_do),
+    mae(static_results$additive, static_results$true_do),
+    mae(static_results$interaction, static_results$true_do)
+  ),
+  RMSE = c(
+    rmse(static_results$naive, static_results$true_do),
+    rmse(static_results$additive, static_results$true_do),
+    rmse(static_results$interaction, static_results$true_do)
+  )
+)
+
+cat("\nSTATIC MODEL ERROR METRICS\n")
+print(round_numeric(static_metrics, 4), row.names = FALSE)
+
+# ==============================================================================
+# PART II. COMMON EXOGENOUS SHOCKS (WITH TRIP-SPECIFIC LATENT EFFECTS)
+# ==============================================================================
+
+generate_common_shocks <- function(
+    n = 1000,
+    T = 30,
+    trip_effect_sd = 0.65) {
+
+  mass <- pmax(rnorm(n, 1.5, 0.5), 0.2)
+  initial_friction <- runif(n, 0.3, 0.9)
+
+  # Observable trip-level condition (e.g., surface roughness / temperature index)
+  env_condition <- rnorm(n, mean = 0, sd = 1)
+
+  # True trip-specific (episode-specific) parameter b_i
+  # Partially explained by observable trip condition + unmeasured trip variation
+  trip_slip_bias <- 0.5 * env_condition - 0.35 * (initial_friction - 0.6) +
+    rnorm(n, mean = 0, sd = trip_effect_sd)
+
+  list(
+    mass = mass,
+    initial_friction = initial_friction,
+    env_condition = env_condition,
+    trip_slip_bias = trip_slip_bias,
+    friction_noise = matrix(rnorm(n * T), nrow = n, ncol = T),
+    friction_sensor_noise = matrix(rnorm(n * T), nrow = n, ncol = T),
+    velocity_sensor_noise = matrix(rnorm(n * T), nrow = n, ncol = T),
+    velocity_noise = matrix(rnorm(n * T), nrow = n, ncol = T),
+    slip_uniform = matrix(runif(n * T), nrow = n, ncol = T),
+    success_uniform = runif(n)
+  )
+}
+
+# ==============================================================================
+# PART III. DYNAMIC ROBOTIC GRASPING / DIGITAL TWIN SIMULATOR
+# ==============================================================================
+
+simulate_dynamic_robot <- function(
+    shocks,
+    policy = c("fixed", "reactive", "adaptive", "calibrated_dt", "causal"),
+    calibrated_model = NULL,
+    estimated_trip_bias = NULL,
+    T = 30,
+    delta = 0.05,
+    force_min = 5,
+    force_max = 40,
+    friction_sd = 0.025,
+    sensor_sd = 0.04,
+    velocity_sensor_sd = 0.05,
+    velocity_sd = 0.12) {
+
+  policy <- match.arg(policy)
+  n <- length(shocks$mass)
+
+  stopifnot(
+    nrow(shocks$friction_noise) == n,
+    ncol(shocks$friction_noise) >= T
+  )
+
+  if (policy == "calibrated_dt" && is.null(calibrated_model)) {
+    stop("`calibrated_model` must be supplied when policy = 'calibrated_dt'.")
+  }
+
+  episodes <- vector("list", n)
+
+  for (i in seq_len(n)) {
+
+    mass <- shocks$mass[i]
+    mu0 <- shocks$initial_friction[i]
+    b_true <- shocks$trip_slip_bias[i]
+    b_hat <- if (!is.null(estimated_trip_bias)) estimated_trip_bias[i] else 0
+
+    mu <- mu0
+    velocity <- 0
+    previous_slip <- 0
+    previous_force <- 15
+    total_slips <- 0
+    total_force_cost <- 0
+    cumulative_risk_index <- 0
+
+    history <- vector("list", T)
+
+    for (t in seq_len(T)) {
+
+      # 1. Dynamic friction & sensor observations
+      mu <- clip(mu + friction_sd * shocks$friction_noise[i, t], 0.2, 1.0)
+      mu_obs <- clip(mu + sensor_sd * shocks$friction_sensor_noise[i, t], 0.2, 1.0)
+      velocity_obs <- velocity + velocity_sensor_sd * shocks$velocity_sensor_noise[i, t]
+
+      # 2. Grip-force policies
+      if (policy == "fixed") {
+
+        force <- 22
+
+      } else if (policy == "reactive") {
+
+        force <- previous_force + 7 * previous_slip
+
+      } else if (policy == "adaptive") {
+
+        force <- previous_force +
+          2.0 * abs(velocity_obs) +
+          5.0 * previous_slip +
+          1.5 * (0.65 - mu_obs)
+
+      } else if (policy == "calibrated_dt") {
+
+        # Hierarchical Digital Twin controller:
+        # Uses calibrated universal parameters + predicted trip-specific bias b_hat
+        target_risk <- 1 - (1 - delta)^(1 / T)
+        candidate_forces <- seq(force_min, force_max, by = 0.5)
+
+        eta_hat <- calibrated_model$intercept +
+          calibrated_model$mass * mass +
+          calibrated_model$force_mu * candidate_forces * mu_obs +
+          calibrated_model$velocity * abs(velocity_obs) +
+          calibrated_model$prev_slip * previous_slip +
+          b_hat
+
+        predicted_risk <- sigmoid(eta_hat)
+        feasible <- which(predicted_risk <= target_risk)
+        force <- if (length(feasible) > 0) candidate_forces[min(feasible)] else force_max
+
+      } else {
+
+        # Oracle causal risk-constrained controller (knows true universal + b_true)
+        target_risk <- 1 - (1 - delta)^(1 / T)
+        candidate_forces <- seq(force_min, force_max, by = 0.5)
+
+        predicted_risk <- sigmoid(
+          TRUE_UNIVERSAL$intercept +
+            TRUE_UNIVERSAL$mass * mass +
+            TRUE_UNIVERSAL$force_mu * candidate_forces * mu_obs +
+            TRUE_UNIVERSAL$velocity * abs(velocity_obs) +
+            TRUE_UNIVERSAL$prev_slip * previous_slip +
+            b_true
+        )
+
+        feasible <- which(predicted_risk <= target_risk)
+        force <- if (length(feasible) > 0) candidate_forces[min(feasible)] else force_max
+      }
+
+      force <- clip(force, force_min, force_max)
+
+      # 3. Dynamic object motion
+      velocity <- max(
+        0,
+        0.75 * velocity +
+          0.12 * mass -
+          0.012 * force * mu +
+          velocity_sd * shocks$velocity_noise[i, t]
+      )
+
+      # 4. True structural slip probability (universal + trip-specific parameter)
+      slip_probability <- sigmoid(
+        TRUE_UNIVERSAL$intercept +
+          TRUE_UNIVERSAL$mass * mass +
+          TRUE_UNIVERSAL$force_mu * force * mu +
+          TRUE_UNIVERSAL$velocity * velocity +
+          TRUE_UNIVERSAL$prev_slip * previous_slip +
+          b_true
+      )
+
+      slip <- as.integer(shocks$slip_uniform[i, t] < slip_probability)
+
+      # 5. Cumulative model-based risk index
+      cumulative_risk_index <- 1 - (1 - cumulative_risk_index) * (1 - slip_probability)
+      total_slips <- total_slips + slip
+      total_force_cost <- total_force_cost + force^2
+
+      # 6. Record trajectory
+      history[[t]] <- data.frame(
+        episode = i,
+        time = t,
+        mass = mass,
+        initial_friction = mu0,
+        env_condition = shocks$env_condition[i],
+        trip_slip_bias_true = b_true,
+        friction = mu,
+        friction_obs = mu_obs,
+        velocity = velocity,
+        velocity_obs = velocity_obs,
+        grip_force = force,
+        force_mu = force * mu_obs,
+        prev_slip = previous_slip,
+        slip_probability = slip_probability,
+        slip = slip,
+        cumulative_risk_index = cumulative_risk_index,
+        force_cost = force^2,
+        policy = policy
+      )
+
+      previous_slip <- slip
+      previous_force <- force
+    }
+
+    success_probability <- sigmoid(3.0 - 5.0 * cumulative_risk_index - 0.15 * total_slips)
+    success <- as.integer(shocks$success_uniform[i] < success_probability)
+
+    episodes[[i]] <- list(
+      history = do.call(rbind, history),
+      summary = data.frame(
+        episode = i,
+        policy = policy,
+        mass = mass,
+        initial_friction = mu0,
+        env_condition = shocks$env_condition[i],
+        trip_slip_bias_true = b_true,
+        success = success,
+        success_probability = success_probability,
+        total_slips = total_slips,
+        any_slip = as.integer(total_slips > 0),
+        cumulative_risk_index = cumulative_risk_index,
+        mean_force = mean(vapply(history, function(x) x$grip_force, numeric(1))),
+        force_cost = total_force_cost
+      )
+    )
+  }
+
+  list(
+    history = do.call(rbind, lapply(episodes, `[[`, "history")),
+    summary = do.call(rbind, lapply(episodes, `[[`, "summary"))
+  )
+}
+
+# ==============================================================================
+# PART IV. MULTI-LEVEL HIERARCHICAL DIGITAL TWIN CALIBRATION
+# ==============================================================================
+
+T_dynamic <- 30
+N_calib <- 200   # "Real-world" historical trips for calibration
+
+calib_shocks <- generate_common_shocks(n = N_calib, T = T_dynamic)
+calib_sim <- simulate_dynamic_robot(shocks = calib_shocks, policy = "adaptive", T = T_dynamic)
+calib_data <- calib_sim$history
+calib_data$episode_f <- factor(calib_data$episode)
+
+# 1. Pooled Calibration (universal parameters only, ignores trip heterogeneity)
+fit_pooled <- glm(
+  slip ~ mass + force_mu + velocity_obs + prev_slip,
+  data = calib_data,
+  family = binomial()
+)
+
+# 2. Unpooled Calibration (separate intercept per trip, no shrinkage)
+fit_unpooled <- glm(
+  slip ~ mass + force_mu + velocity_obs + prev_slip + episode_f - 1,
+  data = calib_data,
+  family = binomial()
+)
+
+# 3. Hierarchical Calibration (universal fixed effects + trip-specific random effects)
+use_lme4 <- requireNamespace("lme4", quietly = TRUE)
+
+if (use_lme4) {
+  library(lme4)
+  fit_hier <- glmer(
+    slip ~ mass + force_mu + velocity_obs + prev_slip + (1 | episode_f),
+    data = calib_data,
+    family = binomial(),
+    control = glmerControl(optimizer = "bobyqa")
+  )
+  fe <- fixef(fit_hier)
+  re <- ranef(fit_hier)$episode_f[, "(Intercept)"]
+  hier_universal <- list(
+    intercept = unname(fe["(Intercept)"]),
+    mass      = unname(fe["mass"]),
+    force_mu  = unname(fe["force_mu"]),
+    velocity  = unname(fe["velocity_obs"]),
+    prev_slip = unname(fe["prev_slip"])
+  )
+  hier_trip_effects <- data.frame(
+    episode = as.integer(rownames(ranef(fit_hier)$episode_f)),
+    b_hat = re
+  )
+} else {
+  # Lightweight empirical-Bayes fallback if lme4 is not installed
+  cat("\nNote: Package 'lme4' not found. Using empirical-Bayes shrinkage fallback.\n")
+  cf_p <- coef(fit_pooled)
+  hier_universal <- list(
+    intercept = unname(cf_p["(Intercept)"]),
+    mass      = unname(cf_p["mass"]),
+    force_mu  = unname(cf_p["force_mu"]),
+    velocity  = unname(cf_p["velocity_obs"]),
+    prev_slip = unname(cf_p["prev_slip"])
+  )
+  # Shrink per-trip residual log-odds toward 0
+  p_pooled_tr <- predict(fit_pooled, type = "response")
+  trip_resid <- tapply(calib_data$slip - p_pooled_tr, calib_data$episode, sum)
+  trip_var <- tapply(p_pooled_tr * (1 - p_pooled_tr), calib_data$episode, sum)
+  prior_prec <- 1 / (0.65^2)
+  hier_trip_effects <- data.frame(
+    episode = as.integer(names(trip_resid)),
+    b_hat = as.numeric(trip_resid / (trip_var + prior_prec))
+  )
+}
+
+# Compare calibrated universal parameters against true structural parameters
+param_comparison <- data.frame(
+  Parameter = c("intercept", "mass", "force_mu", "velocity", "prev_slip"),
+  True_Value = unlist(TRUE_UNIVERSAL),
+  Pooled = c(
+    coef(fit_pooled)["(Intercept)"],
+    coef(fit_pooled)["mass"],
+    coef(fit_pooled)["force_mu"],
+    coef(fit_pooled)["velocity_obs"],
+    coef(fit_pooled)["prev_slip"]
+  ),
+  Hierarchical = unlist(hier_universal)
+)
+
+cat("\n========================================\n")
+cat("UNIVERSAL PARAMETER CALIBRATION COMPARISON\n")
+cat("========================================\n")
+print(round_numeric(param_comparison, 4), row.names = FALSE)
+
+# Model trip-specific parameter variation using observable trip conditions
+trip_meta <- unique(calib_data[, c("episode", "mass", "initial_friction", "env_condition", "trip_slip_bias_true")])
+trip_meta <- merge(trip_meta, hier_trip_effects, by = "episode")
+
+# Future-trip parameter estimator: b_hat_new ~ env_condition + initial_friction + mass
+future_trip_model <- lm(b_hat ~ env_condition + initial_friction + mass, data = trip_meta)
+
+cat("\n========================================\n")
+cat("TRIP-SPECIFIC PARAMETER MODEL (FOR FUTURE TRIPS)\n")
+cat("========================================\n")
+print(summary(future_trip_model)$coefficients)
+
+# Evaluate calibration accuracy on a held-out set of real-world trips
+N_dynamic <- 1000
+delta <- 0.05
+B <- 500
+
+common_shocks <- generate_common_shocks(n = N_dynamic, T = T_dynamic)
+
+# Predict trip-specific parameters for the future/test trips BEFORE running the trip
+future_trip_df <- data.frame(
+  env_condition = common_shocks$env_condition,
+  initial_friction = common_shocks$initial_friction,
+  mass = common_shocks$mass
+)
+predicted_trip_bias <- predict(future_trip_model, newdata = future_trip_df)
+
+# Evaluate calibration predictive accuracy on simulated held-out adaptive trajectories
+val_sim <- simulate_dynamic_robot(shocks = common_shocks, policy = "adaptive", T = T_dynamic)
+val_data <- val_sim$history
+
+pred_pooled <- predict(fit_pooled, newdata = val_data, type = "response")
+pred_hier_global <- sigmoid(
+  hier_universal$intercept +
+    hier_universal$mass * val_data$mass +
+    hier_universal$force_mu * val_data$force_mu +
+    hier_universal$velocity * val_data$velocity_obs +
+    hier_universal$prev_slip * val_data$prev_slip +
+    predicted_trip_bias[val_data$episode]
+)
+
+calibration_metrics <- data.frame(
+  Method = c("Pooled (no trip effect)", "Hierarchical DT (universal + predicted trip effect)"),
+  Prob_MAE = c(mae(pred_pooled, val_data$slip_probability), mae(pred_hier_global, val_data$slip_probability)),
+  Prob_RMSE = c(rmse(pred_pooled, val_data$slip_probability), rmse(pred_hier_global, val_data$slip_probability)),
+  Trip_Bias_RMSE = c(
+    rmse(rep(0, N_dynamic), common_shocks$trip_slip_bias),
+    rmse(predicted_trip_bias, common_shocks$trip_slip_bias)
+  )
+)
+
+cat("\n========================================\n")
+cat("HELD-OUT CALIBRATION ACCURACY\n")
+cat("========================================\n")
+print(round_numeric(calibration_metrics, 4), row.names = FALSE)
+
+# ==============================================================================
+# PART V. DYNAMIC POLICY COMPARISON (INCLUDING CALIBRATED DIGITAL TWIN)
+# ==============================================================================
+
+policies <- c("fixed", "reactive", "adaptive", "calibrated_dt", "causal")
+
+dynamic_results <- lapply(
+  policies,
+  function(p) {
+    simulate_dynamic_robot(
+      shocks = common_shocks,
+      policy = p,
+      calibrated_model = hier_universal,
+      estimated_trip_bias = predicted_trip_bias,
+      T = T_dynamic,
+      delta = delta
+    )
+  }
+)
+names(dynamic_results) <- policies
+
+calculate_policy_metrics <- function(x) {
+  d <- x$summary
+  data.frame(
+    Policy = unique(d$policy),
+    Success_Rate = mean(d$success),
+    Any_Slip_Rate = mean(d$any_slip),
+    Mean_Slips = mean(d$total_slips),
+    Mean_Force = mean(d$mean_force),
+    Mean_Force_Cost = mean(d$force_cost),
+    Mean_Cumulative_Risk = mean(d$cumulative_risk_index)
+  )
+}
+
+dynamic_summary <- do.call(rbind, lapply(dynamic_results, calculate_policy_metrics))
+rownames(dynamic_summary) <- NULL
+
+cat("\n========================================\n")
+cat("DYNAMIC POLICY PERFORMANCE\n")
+cat("========================================\n")
+print(round_numeric(dynamic_summary, 4), row.names = FALSE)
+
+# ==============================================================================
+# PART VI. EPISODE-LEVEL BOOTSTRAP
+# ==============================================================================
+
+bootstrap_policy <- function(summary_data, B = 500) {
+  metric_names <- c("success", "any_slip", "total_slips", "mean_force", "force_cost", "cumulative_risk_index")
+  boot <- matrix(NA_real_, nrow = B, ncol = length(metric_names))
+  colnames(boot) <- metric_names
+  n <- nrow(summary_data)
+
+  for (b in seq_len(B)) {
+    idx <- sample.int(n, size = n, replace = TRUE)
+    d <- summary_data[idx, ]
+    boot[b, ] <- c(
+      mean(d$success), mean(d$any_slip), mean(d$total_slips),
+      mean(d$mean_force), mean(d$force_cost), mean(d$cumulative_risk_index)
+    )
+  }
+
+  estimates <- c(
+    mean(summary_data$success), mean(summary_data$any_slip), mean(summary_data$total_slips),
+    mean(summary_data$mean_force), mean(summary_data$force_cost), mean(summary_data$cumulative_risk_index)
+  )
+
+  data.frame(
+    Metric = metric_names,
+    Estimate = estimates,
+    Lower_95 = apply(boot, 2, quantile, probs = 0.025),
+    Upper_95 = apply(boot, 2, quantile, probs = 0.975)
+  )
+}
+
+bootstrap_results <- do.call(
+  rbind,
+  lapply(dynamic_results, function(x) {
+    out <- bootstrap_policy(x$summary, B = B)
+    out$Policy <- unique(x$summary$policy)
+    out
+  })
+)
+
+cat("\n========================================\n")
+cat("BOOTSTRAP 95% CONFIDENCE INTERVALS\n")
+cat("========================================\n")
+print(round_numeric(bootstrap_results, 4), row.names = FALSE)
+
+# ==============================================================================
+# PART VII. PAIRED POLICY COMPARISONS
+# ==============================================================================
+
+paired_policy_comparison <- function(result_a, result_b, B = 500) {
+  a <- result_a$summary
+  b <- result_b$summary
+  stopifnot(identical(a$episode, b$episode))
+
+  difference <- data.frame(
+    success = a$success - b$success,
+    any_slip = a$any_slip - b$any_slip,
+    total_slips = a$total_slips - b$total_slips,
+    mean_force = a$mean_force - b$mean_force,
+    force_cost = a$force_cost - b$force_cost
+  )
+
+  n <- nrow(difference)
+  boot <- matrix(NA_real_, nrow = B, ncol = ncol(difference))
+  colnames(boot) <- names(difference)
+
+  for (j in seq_len(B)) {
+    idx <- sample.int(n, n, replace = TRUE)
+    boot[j, ] <- colMeans(difference[idx, , drop = FALSE])
+  }
+
+  data.frame(
+    Metric = names(difference),
+    Difference = colMeans(difference),
+    Lower_95 = apply(boot, 2, quantile, 0.025),
+    Upper_95 = apply(boot, 2, quantile, 0.975)
+  )
+}
+
+paired_results <- do.call(
+  rbind,
+  lapply(c("reactive", "adaptive", "calibrated_dt", "causal"), function(p) {
+    out <- paired_policy_comparison(dynamic_results[[p]], dynamic_results[["fixed"]], B = B)
+    out$Comparison <- paste(p, "versus fixed")
+    out
+  })
+)
+
+cat("\n========================================\n")
+cat("PAIRED POLICY DIFFERENCES (vs. fixed)\n")
+cat("========================================\n")
+print(round_numeric(paired_results, 4), row.names = FALSE)
+
+# ==============================================================================
+# PART VIII. VISUALIZATION & SENSITIVITY ANALYSIS
+# ==============================================================================
+
+all_history <- do.call(rbind, lapply(dynamic_results, `[[`, "history"))
+
+if (requireNamespace("ggplot2", quietly = TRUE)) {
+  library(ggplot2)
+
+  p1 <- ggplot(all_history, aes(x = time, y = grip_force, color = policy)) +
+    stat_summary(fun = mean, geom = "line", linewidth = 1) +
+    labs(title = "Dynamic Grip-Force Adaptation (with Calibrated Digital Twin)",
+         x = "Time Step", y = "Mean Grip Force (N)", color = "Controller") +
+    theme_minimal(base_size = 12) + theme(legend.position = "bottom")
+
+  p2 <- ggplot(all_history, aes(x = time, y = slip_probability, color = policy)) +
+    stat_summary(fun = mean, geom = "line", linewidth = 1) +
+    labs(title = "Dynamic Conditional Slip Probability",
+         x = "Time Step", y = "Mean Conditional Slip Probability", color = "Controller") +
+    theme_minimal(base_size = 12) + theme(legend.position = "bottom")
+
+  p3 <- ggplot(trip_meta, aes(x = trip_slip_bias_true, y = b_hat)) +
+    geom_point(alpha = 0.6, color = "steelblue") +
+    geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "red") +
+    labs(title = "Hierarchical Calibration: True vs. Estimated Trip-Specific Parameters",
+         x = "True Trip-Specific Effect", y = "Estimated Trip-Specific Effect (b_hat)") +
+    theme_minimal(base_size = 12)
+
+  p4 <- ggplot(dynamic_summary, aes(x = Policy, y = Success_Rate, fill = Policy)) +
+    geom_col(width = 0.65) +
+    scale_y_continuous(limits = c(0, 1)) +
+    labs(title = "Task Success Rate by Control Policy", x = "Control Policy", y = "Success Probability") +
+    theme_minimal(base_size = 12) + theme(legend.position = "none")
+
+  print(p1); print(p2); print(p3); print(p4)
+
+  ggsave("dynamic_grip_force.pdf", p1, width = 8, height = 5)
+  ggsave("dynamic_slip_probability.pdf", p2, width = 8, height = 5)
+  ggsave("hierarchical_trip_calibration.pdf", p3, width = 7, height = 5)
+  ggsave("dynamic_policy_success.pdf", p4, width = 8, height = 5)
+}
+
+friction_scenarios <- c(0.01, 0.025, 0.05, 0.10)
+sensitivity_results <- list()
+
+for (sd_value in friction_scenarios) {
+  scenario_results <- lapply(
+    policies,
+    function(p) {
+      simulate_dynamic_robot(
+        shocks = common_shocks,
+        policy = p,
+        calibrated_model = hier_universal,
+        estimated_trip_bias = predicted_trip_bias,
+        T = T_dynamic,
+        delta = delta,
+        friction_sd = sd_value
+      )
+    }
+  )
+  names(scenario_results) <- policies
+  scenario_summary <- do.call(rbind, lapply(scenario_results, calculate_policy_metrics))
+  scenario_summary$Friction_SD <- sd_value
+  sensitivity_results[[as.character(sd_value)]] <- scenario_summary
+}
+
+sensitivity_table <- do.call(rbind, sensitivity_results)
+rownames(sensitivity_table) <- NULL
+
+cat("\n========================================\n")
+cat("FRICTION SENSITIVITY ANALYSIS\n")
+cat("========================================\n")
+print(round_numeric(sensitivity_table, 4), row.names = FALSE)
+
+# ==============================================================================
+# PART IX. EXPORT RESULTS
+# ==============================================================================
+
+write.csv(static_results, "static_scm_intervention_results.csv", row.names = FALSE)
+write.csv(static_metrics, "static_scm_error_metrics.csv", row.names = FALSE)
+write.csv(param_comparison, "hierarchical_universal_parameters.csv", row.names = FALSE)
+write.csv(calibration_metrics, "hierarchical_calibration_metrics.csv", row.names = FALSE)
+write.csv(dynamic_summary, "dynamic_policy_summary.csv", row.names = FALSE)
+write.csv(bootstrap_results, "dynamic_bootstrap_results.csv", row.names = FALSE)
+write.csv(paired_results, "dynamic_paired_comparisons.csv", row.names = FALSE)
+write.csv(sensitivity_table, "dynamic_sensitivity_analysis.csv", row.names = FALSE)
+write.csv(all_history, "dynamic_robot_trajectories.csv", row.names = FALSE)
+
+cat("\nAll hierarchical digital twin calibration analyses completed.\n")

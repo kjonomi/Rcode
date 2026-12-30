@@ -8,7 +8,7 @@
 suppressPackageStartupMessages({library(ranger)})
 
 GAMMA <- 0.95; RHO <- 0.8; DELTA <- 0.15; COST <- 0.05
-KAPPAS <- c(0, 0.5, 1); N_REP <- 10; N_TRAJ <- 200; T_LEN <- 50
+KAPPAS <- c(0, 0.5, 1); N_REP <- 100; N_TRAJ <- 200; T_LEN <- 50
 FQI_ITER <- 60; RUN_DQN <- TRUE; DQN_STEPS <- 5000
 OUT <- "results_sim"; dir.create(OUT, showWarnings = FALSE)
 tau <- function(x) 0.5 + 0.5 * x

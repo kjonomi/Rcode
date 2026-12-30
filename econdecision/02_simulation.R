@@ -120,3 +120,44 @@ summ$regret_se <- aggregate(regret ~ kappa + policy, res,
 print(summ[order(summ$kappa, summ$regret), ], row.names = FALSE)
 write.csv(res, file.path(OUT, "replications.csv"), row.names = FALSE)
 write.csv(summ, file.path(OUT, "summary.csv"), row.names = FALSE)
+
+library(ggplot2)
+
+# Put replications.csv in the working directory
+d <- read.csv("replications.csv")
+
+# "optimal" has zero regret by definition, so it is left out
+d <- subset(d, policy != "optimal")
+
+d$policy <- factor(d$policy,
+                   levels = c("never", "always", "myopic", "fqi", "dqn"),
+                   labels = c("Never", "Always", "Myopic", "FQI", "DQN"))
+
+means <- aggregate(regret ~ kappa + policy, data = d, FUN = mean)
+
+cols <- c(Never = "#999999", Always = "#E69F00", Myopic = "#D55E00",
+          FQI = "#0072B2", DQN = "#009E73")
+
+p <- ggplot(d, aes(kappa, regret, colour = policy, shape = policy)) +
+  # individual replications
+  geom_point(position = position_jitterdodge(jitter.width = 0.02,
+                                             dodge.width = 0.12, seed = 1),
+             alpha = 0.2, size = 0.8) +
+  # means across replications
+  geom_line(data = means, position = position_dodge(width = 0.12),
+            linewidth = 0.8) +
+  geom_point(data = means, position = position_dodge(width = 0.12),
+             size = 3) +
+  scale_x_continuous(breaks = c(0, 0.5, 1)) +
+  scale_y_log10(breaks = c(0.01, 0.1, 1, 10),
+                labels = c("0.01", "0.1", "1", "10")) +
+  scale_colour_manual(values = cols) +
+  labs(x = expression(kappa), y = "Regret (log scale)",
+       colour = "Policy", shape = "Policy") +
+  theme_bw(base_size = 12) +
+  theme(panel.grid.minor = element_blank(), legend.position = "bottom")
+
+print(p)
+
+ggsave("regret_by_kappa.pdf", p, width = 7, height = 4.5)
+ggsave("regret_by_kappa.png", p, width = 7, height = 4.5, dpi = 300)

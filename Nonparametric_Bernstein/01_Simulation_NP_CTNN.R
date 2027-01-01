@@ -1,2722 +1,442 @@
 ################################################################################
-# 01_Simulation_NP_CTNN_TENSOR.R
+# 01_Simulation_NP_CTNN_revised.R   (JSCS revision, manuscript 269861339)
 #
-# NONPARAMETRIC COPULA-TENSOR NEURAL NETWORK
-# (BERNSTEIN VS. EMPIRICAL)
-# FOR HIGH-DIMENSIONAL CAUSAL INFERENCE
+# Usage:
+#   Rscript 01_Simulation_NP_CTNN_revised.R check   # transformation checks only
+#   Rscript 01_Simulation_NP_CTNN_revised.R quick   # 2 replications per scenario
+#   Rscript 01_Simulation_NP_CTNN_revised.R         # full study
 #
-# COMPARISON OF 4 METHODS:
-#   1. NP-Bernstein-CTNN
-#   2. NP-Empirical-CTNN
-#   3. Neural S-learner
-#   4. Causal Forest
-#
-# Updated: 2026-09-20
+# Tags such as [R2.1] refer to Reviewer 2, main comment 1.
 ################################################################################
 
-
-############################################################
-# 0. PACKAGE SETUP
-############################################################
+Sys.setenv(CUDA_VISIBLE_DEVICES = "-1")
 
 suppressPackageStartupMessages({
-
   library(keras3)
   library(tensorflow)
   library(MASS)
   library(dplyr)
-  library(tidyr)
   library(ggplot2)
   library(grf)
-  library(gridExtra)
-  library(grid)
-
 })
 
+args <- commandArgs(trailingOnly = TRUE)
+MODE <- if (length(args)) args[1] else "full"
+stopifnot(MODE %in% c("full", "quick", "check"))
 
 ############################################################
-# 1. COMPUTATION AND REPRODUCIBILITY
-############################################################
-
-# Disable GPU if desired
-Sys.setenv(
-  CUDA_VISIBLE_DEVICES = "-1"
-)
-
-# Global reproducibility
-set.seed(20260822)
-
-tf$random$set_seed(
-  20260822L
-)
-
-
-############################################################
-# 2. SIMULATION SETTINGS
+# 1. SETTINGS
 ############################################################
 
 N <- 3000
-
 P <- 50
-
-R <- 100
-
+R <- if (MODE == "quick") 2 else 100
 TRAIN_PROP <- 0.70
-
-VALID_PROP <- 0.15
-
+VALID_PROP <- 0.15          # used for early stopping; test = remaining 15%
 SEED_BASE <- 20260822
 
-
-############################################################
-# 3. NEURAL NETWORK SETTINGS
-############################################################
-
 NN_EPOCHS <- 80
-
 NN_BATCH_SIZE <- 128
-
 NN_PATIENCE <- 10
-
 NN_LEARNING_RATE <- 0.001
-
-
-############################################################
-# 4. CAUSAL FOREST SETTINGS
-############################################################
-
 NUM_TREES <- 1000
-
 MIN_NODE_SIZE <- 10
 
+# NULL gives m = ceiling(n_train^(2/3)); set a number for sensitivity analysis
+BERNSTEIN_DEGREE <- NULL
+
+SCENARIOS <- c("normal", "lognormal", "exponential", "t3",
+               "outliers", "discrete")      # [R1.6, R2.4]
+
+OUT_DIR <- paste0("results_", MODE)
+dir.create(file.path(OUT_DIR, "reps"), recursive = TRUE, showWarnings = FALSE)
 
 ############################################################
-# 5. TRUE POPULATION ATE
+# 2. DATA GENERATION
 ############################################################
-#
-# tau(X) =
-#   1.00
-#   + 0.50 sin(X1)
-#   + 0.30 X2 X3
-#   + 0.25 (X4^2 - 1)
-#
-# With AR(1)-type covariance:
-#
-#   E[sin(X1)] = 0
-#   E[X2 X3] = 0.50
-#   E[X4^2 - 1] = 0
-#
-# Therefore:
-#
-#   E[tau(X)]
-#     = 1 + 0.30(0.50)
-#     = 1.15
-############################################################
-
-TRUE_ATE <- 1.15
-
-
-############################################################
-# 6. BERNSTEIN COPULA SETTINGS
-############################################################
-
-BERNSTEIN_DEGREE <- 10
-
-
-############################################################
-# 7. DATA GENERATING PROCESS
-############################################################
-
-copula_latent <- function(
-    n,
-    theta = 1.5
-) {
-
-  W <- rgamma(
-    n,
-    shape = 1 / theta,
-    rate = 1 / theta
-  )
-
-  E0 <- rexp(n)
-
-  E1 <- rexp(n)
-
-
-  U0 <- (
-    1 + E0 / W
-  )^(-1 / theta)
-
-  U1 <- (
-    1 + E1 / W
-  )^(-1 / theta)
-
-
-  U0 <- pmin(
-    pmax(U0, 1e-6),
-    1 - 1e-6
-  )
-
-  U1 <- pmin(
-    pmax(U1, 1e-6),
-    1 - 1e-6
-  )
-
-
-  cbind(
-    U0,
-    U1
-  )
-}
-
-
-############################################################
-# 8. GENERATE SIMULATION DATA
-############################################################
-
-generate_data <- function(
-    n = N,
-    p = P,
-    copula_theta = 1.5
-) {
-
-  ##########################################################
-  # Covariance matrix
-  ##########################################################
-
-  Sigma <- outer(
-    1:p,
-    1:p,
-    function(i, j) {
-      0.50^abs(i - j)
-    }
-  )
-
-
-  ##########################################################
-  # Correlated covariates
-  ##########################################################
-
-  X <- MASS::mvrnorm(
-    n = n,
-    mu = rep(0, p),
-    Sigma = Sigma
-  )
-
-  colnames(X) <- paste0(
-    "X",
-    1:p
-  )
-
-
-  ##########################################################
-  # Treatment assignment
-  ##########################################################
-
-  eta <-
-    0.35 * X[, 1] -
-    0.25 * X[, 2] +
-    0.20 * X[, 3] * X[, 4] -
-    0.20 * sin(X[, 5]) +
-    0.15 * X[, 6]^2 / 2
-
-
-  e <- plogis(
-    eta
-  )
-
-
-  T <- rbinom(
-    n,
-    size = 1,
-    prob = e
-  )
-
-
-  ##########################################################
-  # True heterogeneous treatment effect
-  ##########################################################
-
-  tau <-
-    1.0 +
-    0.50 * sin(X[, 1]) +
-    0.30 * X[, 2] * X[, 3] +
-    0.25 * (X[, 4]^2 - 1)
-
-
-  ##########################################################
-  # Baseline response
-  ##########################################################
-
-  mu0 <-
-    1.0 +
-    0.50 * X[, 1] -
-    0.35 * X[, 2] +
-    0.30 * X[, 3]^2 +
-    0.25 * sin(X[, 4]) +
-    0.20 * X[, 5] * X[, 6]
-
-
-  ##########################################################
-  # Dependently distributed potential-outcome errors
-  ##########################################################
-
-  U <- copula_latent(
-    n = n,
-    theta = copula_theta
-  )
-
-
-  eps0 <- qnorm(
-    U[, 1]
-  )
-
-  eps1 <- qnorm(
-    U[, 2]
-  )
-
-
-  ##########################################################
-  # Heteroskedastic error scale
-  ##########################################################
-
-  sigma <- exp(
-    0.15 * X[, 1] -
-    0.10 * X[, 2]
-  )
-
-
-  ##########################################################
-  # Potential outcomes
-  ##########################################################
-
-  Y0 <- mu0 +
-    sigma * eps0
-
-  Y1 <- mu0 +
-    tau +
-    sigma * eps1
-
-
-  ##########################################################
-  # Observed outcome
-  ##########################################################
-
-  Y <- ifelse(
-    T == 1,
-    Y1,
-    Y0
-  )
-
-
-  ##########################################################
-  # Return complete data
-  ##########################################################
-
-  data.frame(
-    Y = Y,
-    T = T,
-    e = e,
-    tau = tau,
-    Y0 = Y0,
-    Y1 = Y1,
-    X
-  )
-}
-
-
-############################################################
-# 9. IMPUTATION
-############################################################
-
-impute_train_test <- function(
-    Xtr,
-    Xte
-) {
-
-  Xtr <- as.matrix(
-    Xtr
-  )
-
-  Xte <- as.matrix(
-    Xte
-  )
-
-
-  storage.mode(Xtr) <- "double"
-
-  storage.mode(Xte) <- "double"
-
-
-  for (j in seq_len(ncol(Xtr))) {
-
-    trj <- Xtr[, j]
-
-    trj[
-      !is.finite(trj)
-    ] <- NA
-
-
-    med_j <- median(
-      trj,
-      na.rm = TRUE
-    )
-
-
-    if (!is.finite(med_j)) {
-      med_j <- 0
-    }
-
-
-    Xtr[
-      !is.finite(Xtr[, j]),
-      j
-    ] <- med_j
-
-
-    Xte[
-      !is.finite(Xte[, j]),
-      j
-    ] <- med_j
-  }
-
-
-  list(
-    Xtr = Xtr,
-    Xte = Xte
-  )
-}
-
-
-############################################################
-# 10. STANDARDIZATION
-############################################################
-
-standardize_train_test <- function(
-    Xtr,
-    Xte
-) {
-
-  center <- apply(
-    Xtr,
-    2,
-    mean
-  )
-
-
-  scalev <- apply(
-    Xtr,
-    2,
-    sd
-  )
-
-
-  center[
-    !is.finite(center)
-  ] <- 0
-
-
-  scalev[
-    !is.finite(scalev) |
-      scalev < 1e-8
-  ] <- 1
-
-
-  Xtr_s <- sweep(
-    sweep(
-      Xtr,
-      2,
-      center,
-      "-"
-    ),
-    2,
-    scalev,
-    "/"
-  )
-
-
-  Xte_s <- sweep(
-    sweep(
-      Xte,
-      2,
-      center,
-      "-"
-    ),
-    2,
-    scalev,
-    "/"
-  )
-
-
-  list(
-    Xtr = Xtr_s,
-    Xte = Xte_s,
-    center = center,
-    scale = scalev
-  )
-}
-
-
-############################################################
-# 11. BERNSTEIN COPULA FIT
-############################################################
-
-bernstein_copula_fit <- function(
-    X_train,
-    m = BERNSTEIN_DEGREE
-) {
-
-  X_train <- as.matrix(
-    X_train
-  )
-
-
-  center <- apply(
-    X_train,
-    2,
-    mean
-  )
-
-
-  scalev <- apply(
-    X_train,
-    2,
-    sd
-  )
-
-
-  center[
-    !is.finite(center)
-  ] <- 0
-
-
-  scalev[
-    !is.finite(scalev) |
-      scalev < 1e-8
-  ] <- 1
-
-
-  ##########################################################
-  # Standardized training data
-  ##########################################################
-
-  Z_train <- sweep(
-    sweep(
-      X_train,
-      2,
-      center,
-      "-"
-    ),
-    2,
-    scalev,
-    "/"
-  )
-
-
-  ##########################################################
-  # Store training transformation
-  ##########################################################
-
-  list(
-    center = center,
-    scale = scalev,
-    X_train = X_train,
-    Z_train = Z_train,
-    m = m
-  )
-}
-
-
-############################################################
-# 12. BERNSTEIN COPULA TRANSFORMATION
-############################################################
-
-bernstein_copula_transform <- function(
-    X,
-    fit
-) {
-
-  X <- as.matrix(
-    X
-  )
-
-  storage.mode(X) <- "double"
-
-
-  m <- fit$m
-
-
-  ##########################################################
-  # Apply training-derived standardization
-  ##########################################################
-
-  Z <- sweep(
-    sweep(
-      X,
-      2,
-      fit$center,
-      "-"
-    ),
-    2,
-    fit$scale,
-    "/"
-  )
-
-
-  Z_train <- fit$Z_train
-
-
-  n_obs <- nrow(
-    Z
-  )
-
-  p_cov <- ncol(
-    Z
-  )
-
-  n_tr <- nrow(
-    Z_train
-  )
-
-
-  U <- matrix(
-    NA_real_,
-    nrow = n_obs,
-    ncol = p_cov
-  )
-
-
-  ##########################################################
-  # Bernstein marginal transformation
-  ##########################################################
-
-  for (j in seq_len(p_cov)) {
-
-    train_sorted <- sort(
-      Z_train[, j]
-    )
-
-
-    v <- findInterval(
-      Z[, j],
-      train_sorted
-    ) /
-      (n_tr + 1)
-
-
-    v <- pmin(
-      pmax(v, 1e-5),
-      1 - 1e-5
-    )
-
-
-    bernstein_poly <- numeric(
-      n_obs
-    )
-
-
-    for (k in 0:m) {
-
-      basis_k <-
-        choose(m, k) *
-        (v^k) *
-        ((1 - v)^(m - k))
-
-
-      alpha_k <- mean(
-        dbinom(
-          k,
-          size = m,
-          prob = (1:n_tr) /
-            (n_tr + 1)
-        )
-      )
-
-
-      bernstein_poly <-
-        bernstein_poly +
-        alpha_k * basis_k
-    }
-
-
-    U[, j] <- pmin(
-      pmax(
-        bernstein_poly,
-        1e-5
-      ),
-      1 - 1e-5
-    )
-  }
-
-
-  ##########################################################
-  # Gaussian probability scale
-  ##########################################################
-
-  U <- qnorm(
-    U
-  )
-
-
-  ##########################################################
-  # NOTE:
-  #
-  # Centering/scaling is performed using the supplied
-  # transformation. For consistency, parameters should
-  # ideally be estimated from training data only.
-  ##########################################################
-
-  if (!is.null(fit$U_center)) {
-
-    U <- sweep(
-      sweep(
-        U,
-        2,
-        fit$U_center,
-        "-"
-      ),
-      2,
-      fit$U_scale,
-      "/"
-    )
-  }
-
-
-  storage.mode(U) <- "double"
-
-  U
-}
-
-
-############################################################
-# 13. FIT BERNSTEIN COPULA TRANSFORMATION PARAMETERS
-############################################################
-
-fit_bernstein_copula_complete <- function(
-    X_train,
-    m = BERNSTEIN_DEGREE
-) {
-
-  fit <- bernstein_copula_fit(
-    X_train = X_train,
-    m = m
-  )
-
-
-  ##########################################################
-  # Obtain training probability-scale transformation
-  ##########################################################
-
-  U_train_raw <- bernstein_copula_transform(
-    X = X_train,
-    fit = fit
-  )
-
-
-  ##########################################################
-  # Estimate training-only transformation parameters
-  ##########################################################
-
-  U_center <- apply(
-    U_train_raw,
-    2,
-    mean
-  )
-
-
-  U_scale <- apply(
-    U_train_raw,
-    2,
-    sd
-  )
-
-
-  U_center[
-    !is.finite(U_center)
-  ] <- 0
-
-
-  U_scale[
-    !is.finite(U_scale) |
-      U_scale < 1e-8
-  ] <- 1
-
-
-  fit$U_center <- U_center
-
-  fit$U_scale <- U_scale
-
-
-  fit
-}
-
-
-############################################################
-# 14. EMPIRICAL COPULA FIT
-############################################################
-
-empirical_copula_fit <- function(
-    X_train
-) {
-
-  X_train <- as.matrix(
-    X_train
-  )
-
-
-  center <- apply(
-    X_train,
-    2,
-    mean
-  )
-
-
-  scalev <- apply(
-    X_train,
-    2,
-    sd
-  )
-
-
-  center[
-    !is.finite(center)
-  ] <- 0
-
-
-  scalev[
-    !is.finite(scalev) |
-      scalev < 1e-8
-  ] <- 1
-
-
-  Z_train <- sweep(
-    sweep(
-      X_train,
-      2,
-      center,
-      "-"
-    ),
-    2,
-    scalev,
-    "/"
-  )
-
-
-  ##########################################################
-  # Training empirical copula values
-  ##########################################################
-
-  U_train <- matrix(
-    NA_real_,
-    nrow = nrow(Z_train),
-    ncol = ncol(Z_train)
-  )
-
-
-  for (j in seq_len(ncol(Z_train))) {
-
-    U_train[, j] <-
-      (
-        rank(
-          Z_train[, j],
-          ties.method = "average"
-        ) - 0.5
-      ) /
-      nrow(Z_train)
-  }
-
-
-  U_train <- pmin(
-    pmax(
-      U_train,
-      1e-5
-    ),
-    1 - 1e-5
-  )
-
-
-  U_train <- qnorm(
-    U_train
-  )
-
-
-  ##########################################################
-  # Training-only centering and scaling
-  ##########################################################
-
-  cop_center <- apply(
-    U_train,
-    2,
-    mean
-  )
-
-
-  cop_scale <- apply(
-    U_train,
-    2,
-    sd
-  )
-
-
-  cop_center[
-    !is.finite(cop_center)
-  ] <- 0
-
-
-  cop_scale[
-    !is.finite(cop_scale) |
-      cop_scale < 1e-8
-  ] <- 1
-
-
-  list(
-    center = center,
-    scale = scalev,
-    X_train = X_train,
-    Z_train = Z_train,
-    cop_center = cop_center,
-    cop_scale = cop_scale
-  )
-}
-
-
-############################################################
-# 15. EMPIRICAL COPULA TRANSFORMATION
-############################################################
-
-empirical_copula_transform <- function(
-    X,
-    fit
-) {
-
-  X <- as.matrix(
-    X
-  )
-
-  storage.mode(X) <- "double"
-
-
-  ##########################################################
-  # Standardize using training parameters
-  ##########################################################
-
-  Z <- sweep(
-    sweep(
-      X,
-      2,
-      fit$center,
-      "-"
-    ),
-    2,
-    fit$scale,
-    "/"
-  )
-
-
-  Z_train <- fit$Z_train
-
-  n_train <- nrow(
-    Z_train
-  )
-
-
-  U <- matrix(
-    NA_real_,
-    nrow = nrow(Z),
-    ncol = ncol(Z)
-  )
-
-
-  ##########################################################
-  # Empirical probability transformation
-  ##########################################################
-
-  for (j in seq_len(ncol(Z))) {
-
-    train_sorted <- sort(
-      Z_train[, j]
-    )
-
-
-    ########################################################
-    # Empirical CDF with training sample
-    ########################################################
-
-    U[, j] <-
-      findInterval(
-        Z[, j],
-        train_sorted
-      ) /
-      (n_train + 1)
-  }
-
-
-  U <- pmin(
-    pmax(
-      U,
-      1e-5
-    ),
-    1 - 1e-5
-  )
-
-
-  U <- qnorm(
-    U
-  )
-
-
-  ##########################################################
-  # Apply training-only copula centering/scaling
-  ##########################################################
-
-  U <- sweep(
-    sweep(
-      U,
-      2,
-      fit$cop_center,
-      "-"
-    ),
-    2,
-    fit$cop_scale,
-    "/"
-  )
-
-
-  storage.mode(U) <- "double"
-
-  U
-}
-
-
-############################################################
-# 16. CREATE CTNN TENSOR
-############################################################
-
-make_ctnn_tensor <- function(
-    X_std,
-    U,
-    T
-) {
-
-  X_std <- as.matrix(
-    X_std
-  )
-
-  U <- as.matrix(
-    U
-  )
-
-  T <- as.numeric(
-    T
-  )
-
-
-  n_obs <- nrow(
-    X_std
-  )
-
-  p_cov <- ncol(
-    X_std
-  )
-
-
-  ##########################################################
-  # Four tensor channels:
-  #
-  # Channel 1 = original standardized covariates
-  # Channel 2 = copula-transformed covariates
-  # Channel 3 = treatment indicator
-  # Channel 4 = treatment × copula representation
-  ##########################################################
-
-  Z <- array(
-    0,
-    dim = c(
-      n_obs,
-      p_cov,
-      4
-    )
-  )
-
-
-  Z[, , 1] <- X_std
-
-  Z[, , 2] <- U
-
-
-  Z[, , 3] <-
-    matrix(
-      T,
-      nrow = n_obs,
-      ncol = p_cov
-    )
-
-
-  Z[, , 4] <-
-    U *
-    matrix(
-      T,
-      nrow = n_obs,
-      ncol = p_cov
-    )
-
-
-  storage.mode(Z) <- "double"
-
-  Z
-}
-
-
-############################################################
-# 17. CTNN NEURAL NETWORK
-############################################################
-
-make_tensor_nn <- function(
-    p,
-    n_channels = 4,
-    lr = NN_LEARNING_RATE
-) {
-
-  input <- keras_input(
-    shape = c(
-      p,
-      n_channels
-    ),
-    name = "ctnn_tensor_input"
-  )
-
-
-  x <- input |>
-
-    layer_conv_1d(
-      filters = 32,
-      kernel_size = 3,
-      padding = "same",
-      activation = "relu"
-    ) |>
-
-    layer_batch_normalization() |>
-
-    layer_conv_1d(
-      filters = 32,
-      kernel_size = 3,
-      padding = "same",
-      activation = "relu"
-    ) |>
-
-    layer_dropout(
-      rate = 0.10
-    ) |>
-
-    layer_global_average_pooling_1d() |>
-
-    layer_dense(
-      units = 64,
-      activation = "relu"
-    ) |>
-
-    layer_dropout(
-      rate = 0.10
-    ) |>
-
-    layer_dense(
-      units = 32,
-      activation = "relu"
-    ) |>
-
-    layer_dense(
-      units = 16,
-      activation = "relu"
-    )
-
-
-  output <- x |>
-    layer_dense(
-      units = 1
-    )
-
-
-  model <- keras_model(
-    inputs = input,
-    outputs = output
-  )
-
-
-  model |>
-    compile(
-      optimizer = optimizer_adam(
-        learning_rate = lr
-      ),
-      loss = "mse"
-    )
-
-
-  model
-}
-
-
-############################################################
-# 18. FIT CTNN
-############################################################
-
-fit_ctnn_generic <- function(
-    train,
-    test,
-    p,
-    copula_type = c(
-      "bernstein",
-      "empirical"
-    )
-) {
-
-  copula_type <- match.arg(
-    copula_type
-  )
-
-
-  ##########################################################
-  # Extract covariates
-  ##########################################################
-
-  Xtr <- as.matrix(
-    train[
-      ,
-      paste0(
-        "X",
-        1:p
-      )
-    ]
-  )
-
-
-  Xte <- as.matrix(
-    test[
-      ,
-      paste0(
-        "X",
-        1:p
-      )
-    ]
-  )
-
-
-  ##########################################################
-  # Imputation
-  ##########################################################
-
-  imp <- impute_train_test(
-    Xtr,
-    Xte
-  )
-
-
-  Xtr <- imp$Xtr
-
-  Xte <- imp$Xte
-
-
-  ##########################################################
-  # Standardized original covariates
-  ##########################################################
-
-  std <- standardize_train_test(
-    Xtr,
-    Xte
-  )
-
-
-  Xtr_s <- std$Xtr
-
-  Xte_s <- std$Xte
-
-
-  ##########################################################
-  # Copula representation
-  ##########################################################
-
-  if (
-    copula_type == "bernstein"
-  ) {
-
-    bc_fit <-
-      fit_bernstein_copula_complete(
-        X_train = Xtr,
-        m = BERNSTEIN_DEGREE
-      )
-
-
-    Utr <- bernstein_copula_transform(
-      X = Xtr,
-      fit = bc_fit
-    )
-
-
-    Ute <- bernstein_copula_transform(
-      X = Xte,
-      fit = bc_fit
-    )
-
-  } else {
-
-    ec_fit <- empirical_copula_fit(
-      X_train = Xtr
-    )
-
-
-    Utr <- empirical_copula_transform(
-      X = Xtr,
-      fit = ec_fit
-    )
-
-
-    Ute <- empirical_copula_transform(
-      X = Xte,
-      fit = ec_fit
-    )
-  }
-
-
-  ##########################################################
-  # Tensor construction
-  ##########################################################
-
-  Ztr <- make_ctnn_tensor(
-    X_std = Xtr_s,
-    U = Utr,
-    T = train$T
-  )
-
-
-  Zte <- make_ctnn_tensor(
-    X_std = Xte_s,
-    U = Ute,
-    T = test$T
-  )
-
-
-  ##########################################################
-  # Neural network
-  ##########################################################
-
-  model <- make_tensor_nn(
-    p = p,
-    n_channels = 4
-  )
-
-
-  ##########################################################
-  # Model training
-  ##########################################################
-
-  model |>
-    fit(
-      Ztr,
-      train$Y,
-
-      epochs = NN_EPOCHS,
-
-      batch_size = NN_BATCH_SIZE,
-
-      validation_split = 0.15,
-
-      verbose = 0,
-
-      callbacks = list(
-        callback_early_stopping(
-          monitor = "val_loss",
-          patience = NN_PATIENCE,
-          restore_best_weights = TRUE
-        )
-      )
-    )
-
-
-  ##########################################################
-  # Treatment = 1
-  ##########################################################
-
-  Z1 <- Zte
-
-  Z1[, , 3] <- 1
-
-  Z1[, , 4] <- Ute
-
-
-  ##########################################################
-  # Treatment = 0
-  ##########################################################
-
-  Z0 <- Zte
-
-  Z0[, , 3] <- 0
-
-  Z0[, , 4] <- 0
-
-
-  ##########################################################
-  # Potential outcome predictions
-  ##########################################################
-
-  mu1 <- as.numeric(
-    predict(
-      model,
-      Z1,
-      verbose = 0
-    )
-  )
-
-
-  mu0 <- as.numeric(
-    predict(
-      model,
-      Z0,
-      verbose = 0
-    )
-  )
-
-
-  ##########################################################
-  # CATE
-  ##########################################################
-
-  cate <- mu1 - mu0
-
-
-  list(
-    cate = cate,
-    mu1 = mu1,
-    mu0 = mu0,
-    model = model
-  )
-}
-
-
-############################################################
-# 19. STANDARD NEURAL S-LEARNER
-############################################################
-
-make_standard_nn <- function(
-    input_dim,
-    lr = NN_LEARNING_RATE
-) {
-
-  model <-
-    keras_model_sequential() |>
-
-    layer_dense(
-      units = 64,
-      activation = "relu",
-      input_shape = input_dim
-    ) |>
-
-    layer_dropout(
-      rate = 0.10
-    ) |>
-
-    layer_dense(
-      units = 32,
-      activation = "relu"
-    ) |>
-
-    layer_dense(
-      units = 16,
-      activation = "relu"
-    ) |>
-
-    layer_dense(
-      units = 1
-    )
-
-
-  model |>
-    compile(
-      optimizer = optimizer_adam(
-        learning_rate = lr
-      ),
-      loss = "mse"
-    )
-
-
-  model
-}
-
-
-############################################################
-# 20. FIT STANDARD S-LEARNER
-############################################################
-
-fit_nn <- function(
-    train,
-    test,
-    p
-) {
-
-  Xtr <- as.matrix(
-    train[
-      ,
-      paste0(
-        "X",
-        1:p
-      )
-    ]
-  )
-
-
-  Xte <- as.matrix(
-    test[
-      ,
-      paste0(
-        "X",
-        1:p
-      )
-    ]
-  )
-
-
-  ##########################################################
-  # Imputation and standardization
-  ##########################################################
-
-  imp <- impute_train_test(
-    Xtr,
-    Xte
-  )
-
-
-  std <- standardize_train_test(
-    imp$Xtr,
-    imp$Xte
-  )
-
-
-  ##########################################################
-  # S-learner input
-  ##########################################################
-
-  Ztr <- cbind(
-    std$Xtr,
-    T = train$T
-  )
-
-
-  Zte <- cbind(
-    std$Xte,
-    T = test$T
-  )
-
-
-  ##########################################################
-  # Neural network
-  ##########################################################
-
-  model <- make_standard_nn(
-    input_dim = ncol(Ztr)
-  )
-
-
-  model |>
-    fit(
-      Ztr,
-      train$Y,
-
-      epochs = NN_EPOCHS,
-
-      batch_size = NN_BATCH_SIZE,
-
-      validation_split = 0.15,
-
-      verbose = 0,
-
-      callbacks = list(
-        callback_early_stopping(
-          monitor = "val_loss",
-          patience = NN_PATIENCE,
-          restore_best_weights = TRUE
-        )
-      )
-    )
-
-
-  ##########################################################
-  # Counterfactual treatment = 1
-  ##########################################################
-
-  Z1 <- Zte
-
-  Z1[, ncol(Z1)] <- 1
-
-
-  ##########################################################
-  # Counterfactual treatment = 0
-  ##########################################################
-
-  Z0 <- Zte
-
-  Z0[, ncol(Z0)] <- 0
-
-
-  ##########################################################
-  # Predictions
-  ##########################################################
-
-  mu1 <- as.numeric(
-    predict(
-      model,
-      Z1,
-      verbose = 0
-    )
-  )
-
-
-  mu0 <- as.numeric(
-    predict(
-      model,
-      Z0,
-      verbose = 0
-    )
-  )
-
-
-  ##########################################################
-  # CATE
-  ##########################################################
-
-  mu1 - mu0
-}
-
-
-############################################################
-# 21. POLICY VALUE
-############################################################
-
-calculate_policy_value <- function(
-    Y,
-    T,
-    cate,
-    propensity
-) {
-
-  ##########################################################
-  # Treatment policy
-  ##########################################################
-
-  policy <- ifelse(
-    cate > 0,
-    1,
-    0
-  )
-
-
-  ##########################################################
-  # Observation-specific treatment probability
-  ##########################################################
-
-  action_probability <- ifelse(
-    policy == 1,
-    propensity,
-    1 - propensity
-  )
-
-
-  ##########################################################
-  # Positivity protection
-  ##########################################################
-
-  action_probability <- pmax(
-    action_probability,
-    0.05
-  )
-
-
-  ##########################################################
-  # IPW policy value
-  ##########################################################
-
-  mean(
-    Y *
-      as.numeric(
-        T == policy
-      ) /
-      action_probability,
-    na.rm = TRUE
-  )
-}
-
-
-############################################################
-# 22. CATE EVALUATION
-############################################################
-
-evaluate_cate <- function(
-    cate_hat,
-    cate_true,
-    Y,
-    T,
-    e
-) {
-
-  ##########################################################
-  # Estimated ATE
-  ##########################################################
-
-  ate_hat <- mean(
-    cate_hat,
-    na.rm = TRUE
-  )
-
-
-  ##########################################################
-  # Sample true ATE
-  ##########################################################
-
-  ate_true_sample <- mean(
-    cate_true,
-    na.rm = TRUE
-  )
-
-
-  ##########################################################
-  # Bias relative to population ATE
-  ##########################################################
-
-  bias_theoretical <-
-    ate_hat -
-    TRUE_ATE
-
-
-  ##########################################################
-  # PEHE
-  ##########################################################
-
-  pehe <- sqrt(
-    mean(
-      (
-        cate_hat -
-        cate_true
-      )^2,
-      na.rm = TRUE
-    )
-  )
-
-
-  ##########################################################
-  # Policy value
-  ##########################################################
-
-  policy_value <- calculate_policy_value(
-    Y = Y,
-    T = T,
-    cate = cate_hat,
-    propensity = e
-  )
-
-
-  ##########################################################
-  # Return metrics
-  ##########################################################
-
-  c(
-
-    ATE = ate_hat,
-
-    True_ATE = ate_true_sample,
-
-    Theoretical_ATE = TRUE_ATE,
-
-    Bias = bias_theoretical,
-
-    AbsBias = abs(
-      bias_theoretical
-    ),
-
-    SquaredBias = bias_theoretical^2,
-
-    PEHE = pehe,
-
-    PolicyValue = policy_value
-  )
-}
-
-
-############################################################
-# 23. RUN ONE REPLICATION
-############################################################
-
-run_replication <- function(
-    seed,
-    n = N,
-    p = P
-) {
-
-  ##########################################################
-  # Replication-specific seeds
-  ##########################################################
-
-  set.seed(
-    seed
-  )
-
-  tf$random$set_seed(
-    as.integer(seed)
-  )
-
-
-  ##########################################################
-  # Generate data
-  ##########################################################
-
-  dat <- generate_data(
-    n = n,
-    p = p
-  )
-
-
-  ##########################################################
-  # Random sample split
-  ##########################################################
-
-  idx <- sample(
-    seq_len(n)
-  )
-
-
-  ntr <- floor(
-    TRAIN_PROP * n
-  )
-
-
-  nva <- floor(
-    VALID_PROP * n
-  )
-
-
-  train <- dat[
-    idx[
-      1:ntr
-    ],
-  ]
-
-
-  test <- dat[
-    idx[
-      (ntr + nva + 1):n
-    ],
-  ]
-
-
-  ##########################################################
-  # 1. NP-Bernstein-CTNN
-  ##########################################################
-
-  bernstein_fit <- fit_ctnn_generic(
-    train = train,
-    test = test,
-    p = p,
-    copula_type = "bernstein"
-  )
-
-
-  bernstein_res <- evaluate_cate(
-    cate_hat = bernstein_fit$cate,
-    cate_true = test$tau,
-    Y = test$Y,
-    T = test$T,
-    e = test$e
-  )
-
-
-  ##########################################################
-  # 2. NP-Empirical-CTNN
-  ##########################################################
-
-  empirical_fit <- fit_ctnn_generic(
-    train = train,
-    test = test,
-    p = p,
-    copula_type = "empirical"
-  )
-
-
-  empirical_res <- evaluate_cate(
-    cate_hat = empirical_fit$cate,
-    cate_true = test$tau,
-    Y = test$Y,
-    T = test$T,
-    e = test$e
-  )
-
-
-  ##########################################################
-  # 3. Neural S-Learner
-  ##########################################################
-
-  nn_cate <- fit_nn(
-    train = train,
-    test = test,
-    p = p
-  )
-
-
-  nn_res <- evaluate_cate(
-    cate_hat = nn_cate,
-    cate_true = test$tau,
-    Y = test$Y,
-    T = test$T,
-    e = test$e
-  )
-
-
-  ##########################################################
-  # 4. Causal Forest
-  ##########################################################
-
-  imp <- impute_train_test(
-    train[
-      ,
-      paste0(
-        "X",
-        1:p
-      )
-    ],
-    test[
-      ,
-      paste0(
-        "X",
-        1:p
-      )
-    ]
-  )
-
-
-  std <- standardize_train_test(
-    imp$Xtr,
-    imp$Xte
-  )
-
-
-  cf <- causal_forest(
-    X = std$Xtr,
-    Y = train$Y,
-    W = train$T,
-    num.trees = NUM_TREES,
-    min.node.size = MIN_NODE_SIZE,
-    seed = seed
-  )
-
-
-  cf_cate <- as.numeric(
-    predict(
-      cf,
-      std$Xte,
-      estimate.variance = FALSE
-    )$predictions
-  )
-
-
-  cf_res <- evaluate_cate(
-    cate_hat = cf_cate,
-    cate_true = test$tau,
-    Y = test$Y,
-    T = test$T,
-    e = test$e
-  )
-
-
-  ##########################################################
-  # Combine results
-  ##########################################################
-
-  dplyr::bind_rows(
-
-    data.frame(
-      Method = "NP-Bernstein-CTNN",
-      t(bernstein_res),
-      check.names = FALSE
-    ),
-
-    data.frame(
-      Method = "NP-Empirical-CTNN",
-      t(empirical_res),
-      check.names = FALSE
-    ),
-
-    data.frame(
-      Method = "Neural-S-learner",
-      t(nn_res),
-      check.names = FALSE
-    ),
-
-    data.frame(
-      Method = "Causal-Forest",
-      t(cf_res),
-      check.names = FALSE
-    )
-  )
-}
-
-
-############################################################
-# 24. VALIDATE CONFIGURATION
-############################################################
-
-required_objects <- c(
-  "N",
-  "P",
-  "R",
-  "TRAIN_PROP",
-  "VALID_PROP",
-  "SEED_BASE"
-)
-
-
-missing_objects <- required_objects[
-  !vapply(
-    required_objects,
-    exists,
-    logical(1)
-  )
-]
-
-
-if (length(missing_objects) > 0) {
-
-  stop(
-    paste0(
-      "Missing simulation configuration object(s): ",
-      paste(
-        missing_objects,
-        collapse = ", "
-      )
-    )
-  )
-}
-
-
-############################################################
-# 25. SIMULATION CONFIGURATION
-############################################################
-
-cat("\n============================================================\n")
-cat("SIMULATION CONFIGURATION\n")
-cat("============================================================\n")
-
-cat(
-  "Sample size (N):        ",
-  N,
-  "\n",
-  sep = ""
-)
-
-cat(
-  "Number of covariates:   ",
-  P,
-  "\n",
-  sep = ""
-)
-
-cat(
-  "Replications (R):       ",
-  R,
-  "\n",
-  sep = ""
-)
-
-cat(
-  "Training proportion:    ",
-  TRAIN_PROP,
-  "\n",
-  sep = ""
-)
-
-cat(
-  "Validation proportion: ",
-  VALID_PROP,
-  "\n",
-  sep = ""
-)
-
-cat(
-  "Test proportion:        ",
-  1 - TRAIN_PROP - VALID_PROP,
-  "\n",
-  sep = ""
-)
-
-cat(
-  "Base seed:              ",
-  SEED_BASE,
-  "\n",
-  sep = ""
-)
-
-cat(
-  "True population ATE:    ",
-  TRUE_ATE,
-  "\n",
-  sep = ""
-)
-
-cat(
-  "Bernstein degree:       ",
-  BERNSTEIN_DEGREE,
-  "\n",
-  sep = ""
-)
-
-cat(
-  "Neural epochs:          ",
-  NN_EPOCHS,
-  "\n",
-  sep = ""
-)
-
-cat(
-  "Neural batch size:      ",
-  NN_BATCH_SIZE,
-  "\n",
-  sep = ""
-)
-
-cat(
-  "Causal forest trees:    ",
-  NUM_TREES,
-  "\n",
-  sep = ""
-)
-
-
-############################################################
-# 26. START SIMULATION
-############################################################
-
-cat("\n============================================================\n")
-cat("STARTING SIMULATION BENCHMARK (4 MODELS)\n")
-cat("============================================================\n")
-
-
-results_list <- vector(
-  "list",
-  R
-)
-
-
-simulation_start <- Sys.time()
-
-
-############################################################
-# 27. EXECUTION LOOP
-############################################################
-
-for (r in seq_len(R)) {
-
-  cat(
-    sprintf(
-      "Replication %d/%d\n",
-      r,
-      R
-    )
-  )
-
-
-  results_list[[r]] <- tryCatch(
-
-    {
-
-      run_replication(
-        seed = SEED_BASE + r,
-        n = N,
-        p = P
-      )
-
+# W ~ N(0, AR(0.5)).  X is the observed covariate matrix.
+# V is what the outcome and propensity functions depend on.
+#  normal, lognormal, exponential, t3: V = W and X is a strictly
+#    increasing transform of W (same copula, different margins).
+#  outliers: 5% of entries are inflated; V = X truncated to [-3, 3].
+#  discrete: X has 5 ordered categories; V = category normal score.
+# V is always a function of X, so unconfoundedness holds given X.
+
+make_covariates <- function(n, p, scenario) {
+  Sigma <- 0.5^abs(outer(1:p, 1:p, "-"))
+  W <- MASS::mvrnorm(n, rep(0, p), Sigma)
+  V <- W
+  X <- switch(scenario,
+    normal      = W,
+    lognormal   = exp(W),
+    exponential = qexp(pnorm(W, lower.tail = FALSE, log.p = TRUE),
+                       lower.tail = FALSE, log.p = TRUE),
+    t3          = qt(pnorm(W), df = 3),
+    outliers    = {
+      hit <- matrix(runif(n * p) < 0.05, n, p)
+      Xo <- ifelse(hit, 8 * W, W)
+      V <- pmin(pmax(Xo, -3), 3)
+      Xo
     },
+    discrete    = {
+      K <- matrix(findInterval(W, qnorm((1:4) / 5)) + 1, n, p)
+      V <- matrix(qnorm((K - 0.5) / 5), n, p)
+      K
+    },
+    stop("Unknown scenario: ", scenario))
+  dim(X) <- dim(V) <- c(n, p)
+  colnames(X) <- colnames(V) <- paste0("X", 1:p)
+  list(X = X, V = V)
+}
 
-    error = function(err) {
+true_tau <- function(V) {
+  1 + 0.5 * sin(V[, 1]) + 0.3 * V[, 2] * V[, 3] + 0.25 * (V[, 4]^2 - 1)
+}
 
-      cat(
-        sprintf(
-          "ERROR in replication %d: %s\n",
-          r,
-          conditionMessage(err)
-        )
-      )
+# [R1.7] Errors are independent N(0,1). The previous Clayton dependence
+# between eps0 and eps1 cannot affect the observed data or the CATE.
+generate_data <- function(n, p, scenario) {
+  cv <- make_covariates(n, p, scenario)
+  V <- cv$V
+  e <- plogis(0.35 * V[, 1] - 0.25 * V[, 2] + 0.20 * V[, 3] * V[, 4] -
+              0.20 * sin(V[, 5]) + 0.15 * V[, 6]^2 / 2)
+  A <- rbinom(n, 1, e)
+  tau <- true_tau(V)
+  mu0 <- 1 + 0.5 * V[, 1] - 0.35 * V[, 2] + 0.30 * V[, 3]^2 +
+         0.25 * sin(V[, 4]) + 0.20 * V[, 5] * V[, 6]
+  sigma <- exp(0.15 * V[, 1] - 0.10 * V[, 2])
+  Y <- mu0 + A * tau + sigma * rnorm(n)
+  list(X = cv$X, Y = Y, A = A, e = e, tau = tau, mu0 = mu0)
+}
 
+# Population ATE per scenario by Monte Carlo (tau uses only V1-V4)
+population_ate <- function(scenario, n = 1e6) {
+  set.seed(1)
+  mean(true_tau(make_covariates(n, 4, scenario)$V))
+}
 
+############################################################
+# 3. MARGINAL TRANSFORMATIONS (training data only)
+############################################################
+
+# [R2.1] Bernstein-smoothed distribution function.
+#   v = g(x) = pnorm((x - median) / scale)  maps x into (0, 1)
+#   F_m(v) = sum_{k=0}^m F_n(k/m) * choose(m,k) v^k (1-v)^(m-k)
+# F_n is the training ECDF of g(X). F_m is nondecreasing in x.
+# g is not invariant to monotone transforms of X (state this in paper).
+bernstein_fit <- function(Xtr, m = BERNSTEIN_DEGREE) {
+  if (is.null(m)) m <- ceiling(nrow(Xtr)^(2 / 3))
+  med <- apply(Xtr, 2, median)
+  sc <- apply(Xtr, 2, IQR) / 1.349
+  sdx <- apply(Xtr, 2, sd)
+  sc <- ifelse(sc > 1e-8, sc, ifelse(sdx > 1e-8, sdx, 1))
+  Fk <- sapply(seq_len(ncol(Xtr)), function(j) {
+    ecdf(pnorm((Xtr[, j] - med[j]) / sc[j]))((0:m) / m)
+  })
+  list(m = m, med = med, sc = sc, Fk = Fk, n = nrow(Xtr))
+}
+
+bernstein_cdf <- function(X, fit) {
+  sapply(seq_len(ncol(X)), function(j) {
+    v <- pnorm((X[, j] - fit$med[j]) / fit$sc[j])
+    B <- outer(v, 0:fit$m, function(v, k) dbinom(k, fit$m, v))
+    drop(B %*% fit$Fk[, j])
+  })
+}
+
+# Empirical mid-distribution function; equals (rank - 0.5)/n on training data
+midrank_cdf <- function(X, Xtr) {
+  sapply(seq_len(ncol(X)), function(j) {
+    s <- sort(Xtr[, j])
+    (findInterval(X[, j], s) +
+       findInterval(X[, j], s, left.open = TRUE)) / (2 * length(s))
+  })
+}
+
+to_score <- function(U, n) {
+  qnorm(pmin(pmax(U, 1 / (2 * n)), 1 - 1 / (2 * n)))
+}
+
+scale_by_train <- function(Mtr, M) {
+  ctr <- colMeans(Mtr)
+  sc <- apply(Mtr, 2, sd)
+  sc[!is.finite(sc) | sc < 1e-8] <- 1
+  sweep(sweep(M, 2, ctr, "-"), 2, sc, "/")
+}
+
+# Returns list(std, bern, emp), each a list of train/val/test matrices
+make_representations <- function(X) {
+  Xtr <- X$train
+  n <- nrow(Xtr)
+  bf <- bernstein_fit(Xtr)
+  raw <- list(
+    std  = X,
+    bern = lapply(X, function(M) to_score(bernstein_cdf(M, bf), n)),
+    emp  = lapply(X, function(M) to_score(midrank_cdf(M, Xtr), n)))
+  lapply(raw, function(r) lapply(r, function(M) scale_by_train(r$train, M)))
+}
+
+# Checks to run before any model fitting (also gives the worked example)
+check_transforms <- function() {
+  set.seed(1)
+  Xtr <- matrix(rlnorm(2100), ncol = 1)
+  grid <- matrix(sort(c(Xtr, seq(0, 20, 0.01))), ncol = 1)
+  bf <- bernstein_fit(Xtr)
+  Fb <- bernstein_cdf(grid, bf)[, 1]
+  Fe <- midrank_cdf(grid, Xtr)[, 1]
+  stopifnot(all(diff(Fb) >= -1e-10), all(diff(Fe) >= 0),
+            all(Fb >= 0 & Fb <= 1 + 1e-10))
+  ex <- matrix(c(0.25, 0.5, 1, 2, 4), ncol = 1)
+  cat("Bernstein degree:", bf$m, "\n")
+  print(data.frame(x = ex[, 1], true = plnorm(ex[, 1]),
+                   bernstein = bernstein_cdf(ex, bf)[, 1],
+                   midrank = midrank_cdf(ex, Xtr)[, 1]), digits = 3)
+  cat("Max |Bernstein - true CDF|:", max(abs(Fb - plnorm(grid[, 1]))), "\n")
+}
+
+check_transforms()
+if (MODE == "check") quit(save = "no")
+
+############################################################
+# 4. NETWORKS
+############################################################
+
+# Channel variants [R1.6, R2.4]
+#   S = standardized X, U = transformed X, A = treatment
+make_tensor <- function(S, U, A, variant) {
+  Am <- matrix(A, nrow(S), ncol(S))
+  ch <- switch(variant,
+    base     = list(S, Am),               # no transform, no interaction
+    base_int = list(S, Am, Am * S),       # interaction without transform
+    no_int   = list(S, U, Am),            # transform without interaction
+    full     = list(S, U, Am, Am * U))
+  array(unlist(ch), dim = c(nrow(S), ncol(S), length(ch)))
+}
+
+# pooling = "gap" is the manuscript network. Global average pooling largely
+# discards which covariate is which; "flatten" is a diagnostic for that.
+build_cnn <- function(p, n_ch, pooling = "gap") {
+  input <- keras_input(shape = c(p, n_ch))
+  x <- input |>
+    layer_conv_1d(32, 3, padding = "same", activation = "relu") |>
+    layer_batch_normalization() |>
+    layer_conv_1d(32, 3, padding = "same", activation = "relu") |>
+    layer_dropout(0.10)
+  x <- if (pooling == "gap") layer_global_average_pooling_1d(x) else
+    layer_flatten(x)
+  output <- x |>
+    layer_dense(64, activation = "relu") |>
+    layer_dropout(0.10) |>
+    layer_dense(32, activation = "relu") |>
+    layer_dense(16, activation = "relu") |>
+    layer_dense(1)
+  keras_model(input, output)
+}
+
+build_mlp <- function(input_dim) {
+  keras_model_sequential(input_shape = input_dim) |>
+    layer_dense(64, activation = "relu") |>
+    layer_dropout(0.10) |>
+    layer_dense(32, activation = "relu") |>
+    layer_dense(16, activation = "relu") |>
+    layer_dense(1)
+}
+
+train_and_predict <- function(model, xtr, ytr, xva, yva, x1, x0) {
+  model |> compile(optimizer = optimizer_adam(NN_LEARNING_RATE), loss = "mse")
+  model |> fit(
+    xtr, ytr, validation_data = list(xva, yva),
+    epochs = NN_EPOCHS, batch_size = NN_BATCH_SIZE, verbose = 0,
+    callbacks = list(callback_early_stopping(
+      monitor = "val_loss", patience = NN_PATIENCE,
+      restore_best_weights = TRUE)))
+  as.numeric(predict(model, x1, verbose = 0)) -
+    as.numeric(predict(model, x0, verbose = 0))
+}
+
+fit_cnn <- function(rep_data, d, type, variant, seed,
+                    pooling = "gap", perm = NULL) {
+  set_random_seed(seed)
+  cols <- if (is.null(perm)) seq_len(ncol(d$train$X)) else perm
+  tens <- function(part, A) {
+    make_tensor(rep_data$std[[part]][, cols], rep_data[[type]][[part]][, cols],
+                A, variant)
+  }
+  xtr <- tens("train", d$train$A)
+  model <- build_cnn(length(cols), dim(xtr)[3], pooling)
+  n_te <- length(d$test$Y)
+  train_and_predict(model, xtr, d$train$Y,
+                    tens("val", d$val$A), d$val$Y,
+                    tens("test", rep(1, n_te)), tens("test", rep(0, n_te)))
+}
+
+# Neural S-learner on standardized ("std") or normal-score ("emp") inputs
+fit_slearner <- function(rep_data, d, type, seed) {
+  set_random_seed(seed)
+  Z <- rep_data[[type]]
+  n_te <- length(d$test$Y)
+  model <- build_mlp(ncol(Z$train) + 1)
+  train_and_predict(model,
+                    cbind(Z$train, d$train$A), d$train$Y,
+                    cbind(Z$val, d$val$A), d$val$Y,
+                    cbind(Z$test, rep(1, n_te)), cbind(Z$test, rep(0, n_te)))
+}
+
+############################################################
+# 5. EVALUATION
+############################################################
+
+# policy_true uses the known potential-outcome means (noise free);
+# policy_ipw is the estimator used in the manuscript.  [R2.3, R2.4]
+policy_metrics <- function(policy, te) {
+  prob <- ifelse(policy == 1, te$e, 1 - te$e)
+  c(policy_true = mean(te$mu0 + policy * te$tau),
+    policy_ipw = mean(te$Y * (te$A == policy) / pmax(prob, 0.05)),
+    floor_rate = mean(prob < 0.05))
+}
+
+evaluate <- function(cate, te, ate_pop) {
+  c(ATE = mean(cate),
+    AbsBias = abs(mean(cate) - ate_pop),
+    AbsBiasSample = abs(mean(cate) - mean(te$tau)),
+    PEHE = sqrt(mean((cate - te$tau)^2)),
+    policy_metrics(as.numeric(cate > 0), te))
+}
+
+############################################################
+# 6. ONE REPLICATION
+############################################################
+
+run_replication <- function(scenario, r, ate_pop) {
+  seed <- as.integer(SEED_BASE + 1000 * match(scenario, SCENARIOS) + r)
+  clear_session()
+  set_random_seed(seed)
+
+  dat <- generate_data(N, P, scenario)
+  idx <- sample(N)
+  ntr <- round(TRAIN_PROP * N)
+  nva <- round(VALID_PROP * N)
+  ids <- list(train = idx[1:ntr], val = idx[ntr + 1:nva],
+              test = idx[(ntr + nva + 1):N])
+  d <- lapply(ids, function(i) list(
+    X = dat$X[i, , drop = FALSE], Y = dat$Y[i], A = dat$A[i],
+    e = dat$e[i], tau = dat$tau[i], mu0 = dat$mu0[i]))
+  rd <- make_representations(lapply(d, `[[`, "X"))
+  perm <- sample(P)                      # covariate-order check [R2.4]
+
+  cates <- list(
+    "NP-Bernstein-CTNN" = fit_cnn(rd, d, "bern", "full", seed),
+    "NP-Empirical-CTNN" = fit_cnn(rd, d, "emp", "full", seed),
+    "CNN-NoTransform" = fit_cnn(rd, d, "emp", "base", seed),
+    "CNN-NoTransform-Interaction" = fit_cnn(rd, d, "emp", "base_int", seed),
+    "CNN-Empirical-NoInteraction" = fit_cnn(rd, d, "emp", "no_int", seed),
+    "NP-Empirical-CTNN-Permuted" =
+      fit_cnn(rd, d, "emp", "full", seed, perm = perm),
+    "NP-Empirical-CTNN-Flatten" =
+      fit_cnn(rd, d, "emp", "full", seed, pooling = "flatten"),
+    "Neural S-learner" = fit_slearner(rd, d, "std", seed),
+    "Neural S-learner (normal scores)" = fit_slearner(rd, d, "emp", seed))
+
+  cf <- causal_forest(rd$std$train, d$train$Y, d$train$A,
+                      num.trees = NUM_TREES, min.node.size = MIN_NODE_SIZE,
+                      seed = seed)
+  cates[["Causal Forest"]] <- as.numeric(predict(cf, rd$std$test)$predictions)
+
+  rows <- lapply(names(cates), function(m) {
+    data.frame(Method = m, t(evaluate(cates[[m]], d$test, ate_pop)))
+  })
+
+  # Reference policies [R2.4]
+  n_te <- length(d$test$Y)
+  ref <- list("Treat all" = rep(1, n_te), "Treat none" = rep(0, n_te),
+              "Oracle" = as.numeric(d$test$tau > 0))
+  ref_rows <- lapply(names(ref), function(m) {
+    data.frame(Method = m, t(policy_metrics(ref[[m]], d$test)))
+  })
+
+  cbind(Scenario = scenario, Replication = r, bind_rows(rows, ref_rows))
+}
+
+############################################################
+# 7. RUN (resumable: finished replications are skipped)
+############################################################
+
+for (s in SCENARIOS) {
+  ate_pop <- population_ate(s)
+  for (r in seq_len(R)) {
+    f <- file.path(OUT_DIR, "reps", sprintf("%s_%03d.rds", s, r))
+    if (file.exists(f)) next
+    cat(sprintf("%s: replication %d/%d\n", s, r, R))
+    res <- tryCatch(run_replication(s, r, ate_pop), error = function(err) {
+      cat("  ERROR:", conditionMessage(err), "\n")
       NULL
-    }
-  )
-
-
-  gc()
+    })
+    if (!is.null(res)) saveRDS(res, f)
+    gc()
+  }
 }
 
-
-simulation_end <- Sys.time()
-
-
 ############################################################
-# 28. COMBINE RESULTS
+# 8. SUMMARIES
 ############################################################
 
-valid_results <- results_list[
-  !vapply(
-    results_list,
-    is.null,
-    logical(1)
-  )
-]
+files <- list.files(file.path(OUT_DIR, "reps"), "rds$", full.names = TRUE)
+if (!length(files)) stop("No replication completed.")
+results <- bind_rows(lapply(files, readRDS))
 
+summary_table <- results |>
+  group_by(Scenario, Method) |>
+  summarise(n_rep = n(),
+            across(c(PEHE, AbsBias, AbsBiasSample, ATE,
+                     policy_true, policy_ipw, floor_rate),
+                   list(mean = mean, sd = sd)),
+            .groups = "drop")
 
-if (length(valid_results) == 0) {
-
-  stop(
-    "No simulation replications completed successfully."
-  )
+# Paired differences (method minus reference) with 95% t intervals [R2.4]
+paired_diff <- function(reference) {
+  ref <- results |>
+    filter(Method == reference) |>
+    select(Scenario, Replication, ref_PEHE = PEHE, ref_value = policy_true)
+  results |>
+    filter(!is.na(PEHE), Method != reference) |>
+    inner_join(ref, by = c("Scenario", "Replication")) |>
+    mutate(PEHE = PEHE - ref_PEHE, Value = policy_true - ref_value) |>
+    group_by(Scenario, Method) |>
+    summarise(
+      n_rep = n(),
+      dPEHE = mean(PEHE),
+      dPEHE_half = qt(0.975, n() - 1) * sd(PEHE) / sqrt(n()),
+      dValue = mean(Value),
+      dValue_half = qt(0.975, n() - 1) * sd(Value) / sqrt(n()),
+      .groups = "drop") |>
+    mutate(Reference = reference)
 }
-
-
-results <- dplyr::bind_rows(
-  valid_results,
-  .id = "Replication"
-)
-
-
-results$Replication <- as.integer(
-  results$Replication
-)
-
-
-############################################################
-# 29. REPORT REPLICATION STATUS
-############################################################
-
-successful_replications <-
-  length(valid_results)
-
-
-failed_replications <-
-  R -
-  successful_replications
-
-
-cat("\n============================================================\n")
-cat("REPLICATION STATUS\n")
-cat("============================================================\n")
-
-cat(
-  "Successful replications: ",
-  successful_replications,
-  "\n",
-  sep = ""
-)
-
-cat(
-  "Failed replications:     ",
-  failed_replications,
-  "\n",
-  sep = ""
-)
-
-
-############################################################
-# 30. METHOD ORDER
-############################################################
-
-method_order <- c(
-  "Causal-Forest",
-  "NP-Bernstein-CTNN",
-  "NP-Empirical-CTNN",
-  "Neural-S-learner"
-)
-
-
-############################################################
-# 31. SUMMARY STATISTICS
-############################################################
-
-summary_table <- results %>%
-
-  dplyr::group_by(
-    Method
-  ) %>%
-
-  dplyr::summarise(
-
-    Mean_PEHE = mean(
-      PEHE,
-      na.rm = TRUE
-    ),
-
-    SD_PEHE = sd(
-      PEHE,
-      na.rm = TRUE
-    ),
-
-    Mean_AbsBias = mean(
-      AbsBias,
-      na.rm = TRUE
-    ),
-
-    SD_AbsBias = sd(
-      AbsBias,
-      na.rm = TRUE
-    ),
-
-    Mean_ATE = mean(
-      ATE,
-      na.rm = TRUE
-    ),
-
-    SD_ATE = sd(
-      ATE,
-      na.rm = TRUE
-    ),
-
-    Mean_PolicyValue = mean(
-      PolicyValue,
-      na.rm = TRUE
-    ),
-
-    SD_PolicyValue = sd(
-      PolicyValue,
-      na.rm = TRUE
-    ),
-
-    .groups = "drop"
-  ) %>%
-
-  dplyr::mutate(
-
-    Method = factor(
-      Method,
-      levels = method_order
-    )
-  ) %>%
-
-  dplyr::arrange(
-    Method
-  ) %>%
-
-  dplyr::mutate(
-
-    Method = as.character(
-      Method
-    )
-  )
-
-
-############################################################
-# 32. PRINT NUMERICAL SUMMARY
-############################################################
-
-cat("\n============================================================\n")
-cat("NUMERICAL SUMMARY\n")
-cat("============================================================\n")
-
-print(
-  summary_table
-)
-
-
-############################################################
-# 33. FORMATTED SUMMARY TABLE
-############################################################
-
-summary_display <- summary_table %>%
-
-  dplyr::mutate(
-
-    PEHE = sprintf(
-      "%.4f (%.4f)",
-      Mean_PEHE,
-      SD_PEHE
-    ),
-
-    `Abs Bias` = sprintf(
-      "%.4f",
-      Mean_AbsBias
-    ),
-
-    `Mean ATE` = sprintf(
-      "%.4f",
-      Mean_ATE
-    ),
-
-    `Policy Value` = sprintf(
-      "%.4f",
-      Mean_PolicyValue
-    )
-  ) %>%
-
-  dplyr::select(
-    Method,
-    PEHE,
-    `Abs Bias`,
-    `Mean ATE`,
-    `Policy Value`
-  )
-
-
-############################################################
-# 34. PRINT FORMATTED SUMMARY
-############################################################
-
-cat("\n============================================================\n")
-cat("FORMATTED SUMMARY TABLE\n")
-cat("============================================================\n")
-
-print(
-  summary_display
-)
-
-
-############################################################
-# 35. SAVE CSV RESULTS
-############################################################
-
-write.csv(
-  results,
-  file =
-    "simulation_benchmark_all_replications.csv",
-  row.names = FALSE
-)
-
-
-write.csv(
-  summary_table,
-  file =
-    "simulation_benchmark_summary.csv",
-  row.names = FALSE
-)
-
-
-write.csv(
-  summary_display,
-  file =
-    "simulation_benchmark_summary_display.csv",
-  row.names = FALSE
-)
-
-
-############################################################
-# 36. TABLE THEME
-############################################################
-
-table_theme <- ttheme_default(
-
-  core = list(
-
-    bg_params = list(
-      fill = c(
-        "#F8F9FA",
-        "#FFFFFF"
-      ),
-      col = "#DEE2E6"
-    ),
-
-    fg_params = list(
-      fontsize = 10,
-      fontface = "plain"
-    )
-  ),
-
-  colhead = list(
-
-    bg_params = list(
-      fill = "#1E293B",
-      col = "#1E293B"
-    ),
-
-    fg_params = list(
-      fontsize = 11,
-      fontface = "bold",
-      col = "#FFFFFF"
-    )
-  )
-)
-
-
-table_grob <- tableGrob(
-  summary_display,
-  rows = NULL,
-  theme = table_theme
-)
-
-
-############################################################
-# 37. PEHE COMPARISON PLOT
-############################################################
-
-plot_data <- results %>%
-
-  dplyr::mutate(
-
-    Method = factor(
-      Method,
-      levels = method_order
-    )
-  )
-
-
-p_pehe <- ggplot(
-  plot_data,
-  aes(
-    x = Method,
-    y = PEHE,
-    fill = Method
-  )
-) +
-
-  geom_boxplot(
-    alpha = 0.7,
-    outlier.size = 0.8
-  ) +
-
-  theme_minimal(
-    base_size = 11
-  ) +
-
-  labs(
-    title =
-      "Precision in Estimation of Heterogeneous Effect (PEHE)",
-    x = NULL,
-    y = "PEHE"
-  ) +
-
-  theme(
-    legend.position = "none",
-
-    axis.text.x = element_text(
-      angle = 15,
-      hjust = 1
-    ),
-
-    panel.grid.minor =
-      element_blank()
-  )
-
-
-############################################################
-# 38. ABSOLUTE BIAS COMPARISON PLOT
-############################################################
-
-p_bias <- ggplot(
-  plot_data,
-  aes(
-    x = Method,
-    y = AbsBias,
-    fill = Method
-  )
-) +
-
-  geom_boxplot(
-    alpha = 0.7,
-    outlier.size = 0.8
-  ) +
-
-  theme_minimal(
-    base_size = 11
-  ) +
-
-  labs(
-    title =
-      "Absolute ATE Bias across Replications",
-    x = NULL,
-    y = "Absolute Bias"
-  ) +
-
-  theme(
-    legend.position = "none",
-
-    axis.text.x = element_text(
-      angle = 15,
-      hjust = 1
-    ),
-
-    panel.grid.minor =
-      element_blank()
-  )
-
-
-############################################################
-# 39. PDF OUTPUT
-############################################################
-
-pdf(
-  "simulation_benchmark_results.pdf",
-  width = 11,
-  height = 8.5
-)
-
-
-############################################################
-# 40. PDF PAGE
-############################################################
-
-grid.newpage()
-
-
-grid.text(
-  "Simulation Benchmark: Copula-Tensor Neural Network Performance",
-  y = 0.95,
-  gp = gpar(
-    fontsize = 16,
-    fontface = "bold"
-  )
-)
-
-
-############################################################
-# 41. PAGE LAYOUT
-############################################################
-
-pushViewport(
-  viewport(
-    layout = grid.layout(
-      3,
-      2,
-      heights = unit(
-        c(
-          1,
-          0.8,
-          3.5
-        ),
-        c(
-          "null",
-          "null",
-          "null"
-        )
-      )
-    )
-  )
-)
-
-
-############################################################
-# 42. SUMMARY TABLE
-############################################################
-
-pushViewport(
-  viewport(
-    layout.pos.row = 1,
-    layout.pos.col = 1:2
-  )
-)
-
-
-grid.draw(
-  table_grob
-)
-
-
-popViewport()
-
-
-############################################################
-# 43. PEHE PLOT
-############################################################
-
-pushViewport(
-  viewport(
-    layout.pos.row = 3,
-    layout.pos.col = 1
-  )
-)
-
-
-print(
-  p_pehe,
-  newpage = FALSE
-)
-
-
-popViewport()
-
-
-############################################################
-# 44. ABSOLUTE BIAS PLOT
-############################################################
-
-pushViewport(
-  viewport(
-    layout.pos.row = 3,
-    layout.pos.col = 2
-  )
-)
-
-
-print(
-  p_bias,
-  newpage = FALSE
-)
-
-
-popViewport()
-
-
-############################################################
-# 45. CLOSE PDF
-############################################################
-
-dev.off()
-
-
-############################################################
-# 46. FINAL REPORT
-############################################################
-
-simulation_minutes <- as.numeric(
-  difftime(
-    simulation_end,
-    simulation_start,
-    units = "mins"
-  )
-)
-
-
-cat("\n============================================================\n")
-cat("SIMULATION COMPLETED\n")
-cat("============================================================\n")
-
-cat(
-  "Successful replications: ",
-  successful_replications,
-  "\n",
-  sep = ""
-)
-
-cat(
-  "Failed replications:     ",
-  failed_replications,
-  "\n",
-  sep = ""
-)
-
-cat(
-  "Elapsed time:            ",
-  round(
-    simulation_minutes,
-    2
-  ),
-  " minutes\n",
-  sep = ""
-)
-
-cat("\nOutput files:\n")
-
-cat(
-  "  simulation_benchmark_results.pdf\n"
-)
-
-cat(
-  "  simulation_benchmark_all_replications.csv\n"
-)
-
-cat(
-  "  simulation_benchmark_summary.csv\n"
-)
-
-cat(
-  "  simulation_benchmark_summary_display.csv\n"
-)
-
-cat("============================================================\n")
+paired <- bind_rows(paired_diff("NP-Empirical-CTNN"),
+                    paired_diff("NP-Bernstein-CTNN"))
+
+write.csv(results, file.path(OUT_DIR, "all_replications.csv"), row.names = FALSE)
+write.csv(summary_table, file.path(OUT_DIR, "summary.csv"), row.names = FALSE)
+write.csv(paired, file.path(OUT_DIR, "paired_differences.csv"),
+          row.names = FALSE)
+
+p_pehe <- ggplot(filter(results, !is.na(PEHE)), aes(Method, PEHE)) +
+  geom_boxplot(outlier.size = 0.6) +
+  facet_wrap(~ Scenario, scales = "free_x") +
+  coord_flip() +
+  theme_minimal(base_size = 10) +
+  labs(x = NULL, y = "PEHE")
+ggsave(file.path(OUT_DIR, "pehe_by_scenario.pdf"), p_pehe,
+       width = 13, height = 8)
+
+# Software versions [R1.8]
+writeLines(c(
+  capture.output(sessionInfo()),
+  paste("TensorFlow:", tf$`__version__`),
+  paste("Keras:", reticulate::import("keras")$`__version__`),
+  capture.output(reticulate::py_config())),
+  file.path(OUT_DIR, "software_versions.txt"))
+
+print(as.data.frame(summary_table[, c("Scenario", "Method", "n_rep",
+                                      "PEHE_mean", "PEHE_sd",
+                                      "policy_true_mean")]), digits = 4)
+cat("\nDone. Output in", OUT_DIR, "\n")
